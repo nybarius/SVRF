@@ -46,7 +46,7 @@ import os
 import stat
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path
 from typing import Callable
 
@@ -127,8 +127,11 @@ class Train:
                  comment: bool = True, is_union: Callable[[str], bool] = lambda p: False,
                  pr_comments: bool = True, status_checks: bool = True, dashboard_url: str = "",
                  hold_label: str = "train:hold", tree_provider=None, on_receipt=None, landing_decision=None,
-                 stop_requested: Callable[[], bool] = lambda: False):
+                 stop_requested: Callable[[], bool] = lambda: False,
+                 between: Callable[[], None] | None = None, between_seconds: float = 15):
         self.git, self.gh, self.gate = git, github, gate
+        # The owner's reads served while this run waits on a gate (`_serve`), every `between_seconds`.
+        self.between, self.between_seconds = between, between_seconds
         self.on_receipt, self._projection_facts = on_receipt, None
         self.landing_decision = landing_decision
         self.event_owner = process_identity(os.getpid())
@@ -485,6 +488,45 @@ class Train:
             return {"stop_requested": self.stop_requested}
         return {}
 
+    @staticmethod
+    def _gate_priority(admit) -> dict:
+        # A guard that orders waiters serves the ready gate before a fresh admission read.
+        try:
+            parameter = inspect.signature(admit).parameters.get("gate")
+        except (TypeError, ValueError):
+            return {}
+        return {"gate": True} if parameter is not None and parameter.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY) else {}
+
+    def _serve(self, future):
+        """The gate future's original result. Until it returns, the calling thread serves
+        `between`: the owner's reads that need no gate (finished admissions, free slots)
+        do not wait for this one. Not after a stop (a landed-tree mismatch): nothing new
+        starts then. A failing `between` is recorded once and not called again in this
+        run; it never cuts the landing short."""
+        while self.between is not None and not self.stopped:
+            try:
+                return future.result(timeout=self.between_seconds)
+            except FutureTimeout:
+                if future.done():
+                    raise
+            try:
+                self.between()
+            except Exception as error:
+                self.between = None
+                self.alert("BETWEEN_FAILED", reason=f"{type(error).__name__}:{error}"[:200])
+        return future.result()
+
+    def _gate_serving(self, family: dict, base: str) -> dict:
+        """`gate_family` on its own thread when there is a `between` to serve meanwhile."""
+        if self.between is None:
+            return self.gate_family(family, base)
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gate")
+        try:
+            return self._serve(executor.submit(self.gate_family, family, base))
+        finally:
+            executor.shutdown(wait=True)  # the running gate stays owned until its result is recorded
+
     def gate_family(self, family: dict, base: str) -> dict:
         """One gate of the family's folded tree, admitted by the memory guard."""
         for n in family["prs"]:
@@ -514,7 +556,7 @@ class Train:
                 memory_status = "running"
                 memory_started = time.monotonic()
                 admit = self.memory.admit
-                with admit(**self._stop_arguments(admit)):
+                with admit(**self._stop_arguments(admit), **self._gate_priority(admit)):
                     memory_seconds = round(time.monotonic() - memory_started, 3)
                     memory_status = "complete"
                     check_stop(self.stop_requested)
@@ -797,7 +839,7 @@ class Train:
             if self.stop_requested():
                 requeue.extend(family["prs"])
                 continue
-            gated = self.gate_family(family, base)
+            gated = self._gate_serving(family, base)
             if gated.get("read_failure"):
                 for n in family["prs"]:
                     self.retry_later(n, gated["read_failure"])
@@ -870,7 +912,7 @@ class Train:
         try:
             for index, (family, future) in enumerate(zip(families, futures)):
                 later = [n for f in families[index + 1:] for n in f["prs"]]
-                gated = future.result() if future is not None else None
+                gated = self._serve(future) if future is not None else None
                 if gated is None:
                     family["status"] = "REQUEUED"
                     requeue.extend(family["prs"] + later)
@@ -906,6 +948,13 @@ class Train:
                 cancelled = future is None or future.cancel()
                 if cancelled and self.stop_requested():
                     family["status"] = "REQUEUED"
+            for future in futures:
+                # A speculative gate already running finishes before the round returns: serve meanwhile.
+                if future is not None and not future.cancelled() and self.between is not None:
+                    try:
+                        self._serve(future)
+                    except Exception:
+                        pass  # its own result path recorded or retries it; shutdown below still owns it
             # Every running gate remains owned until its original result is
             # recorded. A late stop may follow any earlier predicate sample.
             executor.shutdown(wait=True, cancel_futures=True)
