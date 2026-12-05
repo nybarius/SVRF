@@ -43,6 +43,8 @@ class TrainConfig:
     snapshot_limit: int = 1000       # the most open pull requests one snapshot lists (ten 100-row pages)
     interval_seconds: float = 300
     tick_seconds: float | None = None  # a tick ends after this long; reads still running carry into the next (watch)
+    # while a landing gates, finished admissions are received and free slots refilled every this many seconds
+    between_seconds: float | None = None
 
 
 @dataclass
@@ -206,6 +208,9 @@ def from_dict(value: dict, *, root: Path | None = None) -> Config:
     tick = config.train.tick_seconds
     if tick is not None and (isinstance(tick, bool) or not isinstance(tick, (int, float)) or tick <= 0):
         raise ConfigError("train.tick_seconds must be a positive number of seconds")
+    between = config.train.between_seconds
+    if between is not None and (isinstance(between, bool) or not isinstance(between, (int, float)) or between <= 0):
+        raise ConfigError("train.between_seconds must be a positive number of seconds")
     timeout = config.merge.tree_timeout_seconds
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
         raise ConfigError("[merge] tree_timeout_seconds must be a positive number of seconds")

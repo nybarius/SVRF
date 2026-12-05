@@ -278,6 +278,7 @@ Unknown keys are refused.
 | `train.snapshot_limit` | `1000` | the most open pull requests one snapshot lists; more is refused as `SNAPSHOT_LIMIT_EXCEEDED` |
 | `train.interval_seconds` | `300` | sleep between rounds in `watch` |
 | `train.tick_seconds` | unset | end a tick after this long; admission reads still running carry into the next tick of the same process (`watch`). Unset: a tick waits for all its reads |
+| `train.between_seconds` | unset | while a landing gates, receive finished admission reads and refill free slots every this many seconds; what they admit lands in the landing that follows. Unset: the landing owns the owner's thread until it returns |
 | `labels.hold` | `"train:hold"` | label that keeps a pull request out |
 | `repair.enabled` | `true` | push mechanical fixes (union merges, stale base) to pull-request branches |
 | `repair.union_merge` | `[]` | globs of files merged by git's union merge (`merge=union`) instead of conflicting |

@@ -38,6 +38,7 @@ import subprocess
 import json
 import math
 import re
+import threading
 import time
 from threading import Event
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -95,8 +96,12 @@ class Daemon:
                  admission_watch: list[str] | None = None, jobs: int = 1, memory=None, demand=None,
                  admission_jobs: int | None = None, admission_capacity_command: str | None = None,
                  admission_priority_command: str | None = None, admission_round_reads: int | None = None,
-                 tick_seconds: float | None = None):
+                 tick_seconds: float | None = None, between_seconds: float | None = None):
         self.git, self.gh, self.gate, self.admission = git, github, gate, admission
+        # While a landing runs, the train serves this owner's reads every `between_seconds` (None: never):
+        # finished admissions are received and free slots refilled instead of waiting out the gate.
+        self.between_seconds = between_seconds
+        self._state_lock = threading.RLock()
         self.state_dir = Path(state_dir).expanduser()
         self.receipts = Path(receipts).expanduser()
         self.base = base
@@ -840,14 +845,87 @@ class Daemon:
                 ready = {future for future, n in pending.items()
                          if future.done() and self.inflight.get(n, {}).get("future") is future}
                 receive(ready, pending, batch)
-            if batch:
+            while batch:
                 if summary["stopped"]:
                     for n in batch:
                         self._retry(summary, n, "TRAIN_STOPPED")
-                else:
-                    self.land(batch, [known[n] for n in batch], {n: known[n] for n in batch}, state, summary)
+                    break
+                self.land(batch, [known[n] for n in batch], {n: known[n] for n in batch}, state, summary,
+                          between=pump if self.between_seconds else None)
+                # Heads admitted while that landing ran land next, before a fresh read
+                # can claim the reservation their gate needs.
+                batch, carry[:] = list(carry), []
 
         deadline = started + self.tick_seconds if self.tick_seconds else None
+        carry: list[int] = []  # admitted while a landing ran; the next landing carries them
+        listed, barren = [started], [False]  # the last list read; whether a landing-time read started nothing
+
+        def refill(landing: bool = False) -> bool:
+            """A slot freed by a finished read is refilled from the current snapshot's queue (only when the round
+            was cut short: the list is read again when it left candidates unread). A running landing ends no tick:
+            meanwhile a free slot reads the list again while the snapshot left heads unread, and otherwise (or
+            after such a read started nothing) once per tick period, as the next tick would, each time after
+            observing the admission capacity again. True when a read was submitted."""
+            if summary["stopped"] or self._stop_requested:
+                return False
+            room = slots
+            if landing:
+                if self.admission_jobs - len(self.inflight) <= 0:
+                    return False
+                period = self.tick_seconds or self.between_seconds
+                if not (time.monotonic() - listed[0] >= period or (summary.get("deferred") and not barren[0])):
+                    return False
+                listed[0], barren[0] = time.monotonic(), True
+                if self.admission_capacity_command:
+                    capacity, _ = self._admission_capacity()
+                    if not capacity:
+                        return False
+                    room = min(self.admission_jobs, capacity, self._pool_slots)
+            elif not (summary.get("deferred") and (deadline is None or time.monotonic() < deadline)):
+                return False
+            if room - len(self.inflight) <= 0:
+                return False
+            listed[0] = time.monotonic()
+            summary.pop("deferred", None)
+            more = self._discover(requested, changed, state, summary, skip=set(self.inflight), seen=seen,
+                                  refill=True)
+            more = self._order_candidates(more or [], room, state, summary)
+            # a declared head whose read failed this tick is not read again until the next tick lists: until
+            # then no undeclared head is taken, so the declared lead the next tick instead of a whole backlog
+            declared = (summary.get("admission_priority") or {}).get("read") or []
+            unread = [n for n in declared if n in seen and n in summary["retry_later"]]
+            if unread:
+                more = [r for r in more or [] if int(r["number"]) in declared]
+                summary["refill_stopped"] = {"declared_unread": unread}
+                if not more:
+                    summary.pop("deferred", None)
+            if not more:
+                return False
+            more = self._owned_candidates(more, room, summary)
+            try:
+                more_base = self._stage(more)
+            except ReadFailed:
+                return False
+            if not more:
+                return False
+            seen.update({int(r["number"]): r.get("headRefOid") for r in more})
+            self._submit(more, more_base)
+            barren[0] = False
+            return True
+
+        def pump() -> None:
+            """Served by the train on this thread between polls of a running gate: finished admissions are
+            received (holds, retries, admits into `carry`) and free slots read new heads. Gate threads
+            project their receipts under the same lock."""
+            with self._state_lock:
+                if self._stop_requested:
+                    return
+                pending = {item["future"]: n for n, item in self.inflight.items()}
+                ready = {future for future in pending if future.done()}
+                if ready:
+                    receive(ready, pending, carry)
+                if refill(landing=True) or ready:
+                    self.save(state, summary)
         try:
             self._submit(candidates, base)
             while self.inflight and not self._stop_requested:
@@ -865,33 +943,7 @@ class Daemon:
                 land_before_refill = self.memory is not None
                 if land_before_refill:
                     land_batch(batch, pending)
-                # a slot freed by a finished read is refilled from the current snapshot's queue
-                # (only when the round was cut short: the list is read again when it left candidates unread)
-                if (summary.get("deferred") and slots - len(self.inflight) > 0 and not summary["stopped"]
-                        and not self._stop_requested
-                        and (deadline is None or time.monotonic() < deadline)):
-                    summary.pop("deferred", None)
-                    more = self._discover(requested, changed, state, summary, skip=set(self.inflight), seen=seen,
-                                          refill=True)
-                    more = self._order_candidates(more or [], slots, state, summary)
-                    # a declared head whose read failed this tick is not read again until the next tick lists: until
-                    # then no undeclared head is taken, so the declared lead the next tick instead of a whole backlog
-                    declared = (summary.get("admission_priority") or {}).get("read") or []
-                    unread = [n for n in declared if n in seen and n in summary["retry_later"]]
-                    if unread:
-                        more = [r for r in more or [] if int(r["number"]) in declared]
-                        summary["refill_stopped"] = {"declared_unread": unread}
-                        if not more:
-                            summary.pop("deferred", None)
-                    if more:
-                        more = self._owned_candidates(more, slots, summary)
-                        try:
-                            more_base = self._stage(more)
-                        except ReadFailed:
-                            more = []
-                        if more:
-                            seen.update({int(r["number"]): r.get("headRefOid") for r in more})
-                            self._submit(more, more_base)
+                refill()
                 # Without a shared guard, retain admission overlap during the gate.
                 if not land_before_refill:
                     land_batch(batch, pending)
@@ -907,14 +959,17 @@ class Daemon:
         self.save(state, summary)
         return summary
 
-    def land(self, admitted: list[int], rows: list[dict], by_number: dict, state: dict, summary: dict) -> None:
+    def land(self, admitted: list[int], rows: list[dict], by_number: dict, state: dict, summary: dict,
+             between: Callable[[], None] | None = None) -> None:
         def observed(receipt, path, digest):
-            project_receipt(state, receipt, path, digest, self.clock())
-            self.save(state, summary)
+            with self._state_lock:
+                project_receipt(state, receipt, path, digest, self.clock())
+                self.save(state, summary)
+        serving = {"between": between, "between_seconds": self.between_seconds} if between else {}
         train = Train(self.git, self.gh, self.gate, receipts=self.receipts, clock=self.clock, sleep=self.sleep,
                       dry_run=self.dry_run, is_union=self.is_union, on_receipt=observed,
                       **{**self.train_options, "hold_label": self.hold_label,
-                         "stop_requested": lambda: self._stop_requested})
+                         "stop_requested": lambda: self._stop_requested}, **serving)
         receipt = train.run(admitted, rows=rows)
         summary["receipt"] = str(train.path)
         summary["receipts"].append(str(train.path))

@@ -18,6 +18,16 @@ project intends to follow [Semantic Versioning](https://semver.org/) once it rea
 
 ### Added
 
+- `train.between_seconds`: a running landing no longer idles the admission slots. Between polls
+  of a gate (the round's families and a red family's bisection gates alike) the train serves the
+  owner on its own thread: finished admission reads are received (holds, retries, admits) and a
+  free slot reads the list again, promptly while the snapshot left heads unread and otherwise
+  once per tick period, after observing the admission capacity again. Heads admitted meanwhile
+  land in the landing that follows, before a fresh read. Gate threads project receipts under
+  the same lock. Nothing is served after a stop or a landed-tree mismatch. Unset keeps the
+  previous behaviour.
+- `MemoryGuard` serves a waiting gate before a waiting admission read: the reservation a
+  finished read releases goes to the ready gate.
 - Attributed splitting of a red family. When the gate's failing lines name a path (or that
   path below its top directory) that exactly one member changed, the family is split into the
   other members and that member alone, instead of halves. Each part is still gated, so no

@@ -73,6 +73,7 @@ class MemoryGuard:
         self.need_gb, self.reserve_gb = need_gb, reserve_gb
         self.available_gb, self.sleep, self.poll = available_gb, sleep, poll
         self.running = 0
+        self.gates_waiting = 0
         self.lock = threading.Lock()
         self._changed = threading.Condition(self.lock)
         self._wait_for_release = sleep is time.sleep
@@ -81,17 +82,29 @@ class MemoryGuard:
         return self.available_gb() - self.need_gb * running >= self.need_gb + self.reserve_gb
 
     @contextmanager
-    def admit(self, *, stop_requested=None):
-        while True:
-            check_stop(stop_requested)
+    def admit(self, *, stop_requested=None, gate: bool = False):
+        """One reservation. A gate that waits is served before any admission read: the
+        reservation a finished read releases goes to the ready gate, whichever thread
+        happens to look first. Both test the same `fits`, so the order loses no capacity."""
+        if gate:
             with self.lock:
-                if self.fits(self.running):
-                    self.running += 1
-                    break
-                if self._wait_for_release and self.poll > 0:
-                    self._changed.wait(self.poll)
-                    continue
-            self.sleep(self.poll)
+                self.gates_waiting += 1
+        try:
+            while True:
+                check_stop(stop_requested)
+                with self.lock:
+                    if (gate or not self.gates_waiting) and self.fits(self.running):
+                        self.running += 1
+                        break
+                    if self._wait_for_release and self.poll > 0:
+                        self._changed.wait(self.poll)
+                        continue
+                self.sleep(self.poll)
+        finally:
+            if gate:
+                with self.lock:
+                    self.gates_waiting -= 1
+                    self._changed.notify_all()
         try:
             check_stop(stop_requested)
             yield
