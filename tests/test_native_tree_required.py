@@ -137,6 +137,125 @@ class NativeTreeRequired(unittest.TestCase):
         self.assertEqual(len(gate.trees), 1)
         self.assertTrue(any(row["alert"] == "PREPARE_DIVERGED" for row in receipt["alerts"]))
 
+    def test_address_removal_cannot_restore_fallback_in_the_next_round(self):
+        address = self.enroll()
+        repo = FakeRepo([11])
+        gh, gate = FakeGitHub(repo), FakeGate(repo)
+        provider = NativeProvider(repo)
+        original = provider.propose
+        requirements = []
+
+        def read(ours, theirs, *, required=False):
+            requirements.append(required)
+            if len(requirements) == 1:
+                address.unlink()
+                return original(ours, theirs, required=required)
+            return None, "PROVIDER_EXIT:126:NATIVE_MERGE_DOCUMENT_UNOBSERVED"
+
+        provider.propose = read
+        receipt = train(repo, gh, gate, self.root / "receipts",
+                        tree_provider=provider, max_rounds=2).run([11])
+        self.assertEqual((gh.merged, repo.pushes), ([], []))
+        self.assertGreaterEqual(len(requirements), 3)
+        self.assertTrue(all(requirements), requirements)
+        self.assertEqual(receipt["prs"]["11"]["native_tree_head"], "h11")
+        self.assertEqual(receipt["tree_provider"]["git"], 0)
+
+    def test_bisection_replanning_keeps_the_original_head_requirement(self):
+        address = self.enroll()
+        repo = FakeRepo([11, 12])
+        gh, gate = FakeGitHub(repo), FakeGate(repo, bad={12})
+        provider = NativeProvider(repo)
+        original = provider.propose
+        requirements = []
+
+        def read(ours, theirs, *, required=False):
+            if ours == "h11":
+                requirements.append(required)
+                if len(requirements) == 1:
+                    address.unlink()
+                else:
+                    return None, "PROVIDER_EXIT:126:NATIVE_MERGE_DOCUMENT_UNOBSERVED"
+            return original(ours, theirs, required=required)
+
+        provider.propose = read
+        receipt = train(repo, gh, gate, self.root / "receipts",
+                        tree_provider=provider, max_rounds=1).run([11, 12])
+        self.assertEqual((gh.merged, repo.pushes), ([], []))
+        self.assertGreaterEqual(len(requirements), 2)
+        self.assertTrue(all(requirements), requirements)
+        self.assertTrue(receipt["splits"], "the original red family was not bisected")
+        self.assertEqual(receipt["prs"]["11"]["native_tree_head"], "h11")
+
+    def test_a_changed_head_cannot_borrow_the_previous_heads_requirement(self):
+        address = self.enroll()
+        repo = FakeRepo([11])
+        gh, gate = FakeGitHub(repo), FakeGate(repo)
+        provider = NativeProvider(repo)
+        owner = train(repo, gh, gate, self.root / "receipts", tree_provider=provider)
+        owner.snapshot([11])
+        original = owner.plan([11], repo.main)
+        self.assertTrue(original["steps"][0]["native_tree_required"])
+        address.unlink()
+        changed = repo._new({0, 11, 99}, ("h11",))
+        repo.heads[11] = repo.branches["pr-11"] = changed
+        provider.mode = "refuse"
+        owner.snapshot([11])
+        family = owner.plan([11], repo.main)
+        self.assertIsNotNone(family)
+        self.assertEqual(provider.requirements, [True, False])
+        self.assertEqual(family["steps"][0]["tree_source"], "git")
+        self.assertNotIn("native_tree_required", family["steps"][0])
+        self.assertNotIn("native_tree_head", owner.receipt["prs"]["11"])
+
+    def _restart_after_native_address_removal(self, *, disable=False):
+        address = self.enroll()
+        repo = DaemonRepo([11])
+        gh, clock = DaemonGitHub(repo), Clock()
+        provider = NativeProvider(repo)
+        original = provider.propose
+        requirements = []
+
+        def read(ours, theirs, *, required=False):
+            requirements.append(required)
+            if len(requirements) == 1:
+                address.unlink()
+                return original(ours, theirs, required=required)
+            return None, "PROVIDER_EXIT:126:NATIVE_MERGE_DOCUMENT_UNOBSERVED"
+
+        provider.propose = read
+
+        def owner():
+            return Daemon(repo, gh, FakeGate(repo), Admission(), state_dir=self.root / "state",
+                          receipts=self.root / "receipts", clock=clock, sleep=clock.sleep,
+                          train_options={"poll_seconds": 0, "max_rounds": 1, "tree_provider": provider})
+
+        daemon = owner()
+        first = daemon.tick()
+        daemon.close()
+        self.assertEqual(first["merged"], [])
+        if disable:
+            os.environ.pop("METON_MERGE_PROJECT")
+        restarted = owner()
+        self.addCleanup(restarted.close)
+        second = restarted.tick()
+        return repo, gh, requirements, second
+
+    def test_a_restarted_daemon_receives_the_exact_head_requirement_from_its_receipt(self):
+        repo, gh, requirements, summary = self._restart_after_native_address_removal()
+        self.assertEqual((gh.merged, repo.pushes), ([], []))
+        self.assertGreaterEqual(len(requirements), 3)
+        self.assertTrue(all(requirements), requirements)
+        self.assertEqual(summary["merged"], [])
+        self.assertIn(11, summary["retry_later"])
+
+    def test_disabling_the_native_project_preserves_the_original_route_after_restart(self):
+        repo, gh, requirements, summary = self._restart_after_native_address_removal(disable=True)
+        self.assertEqual(gh.merged, [11])
+        self.assertTrue(repo.pushes)
+        self.assertEqual(requirements, [True, True, False, False])
+        self.assertEqual(summary["merged"], [11])
+
     def test_a_changed_task_borrowed_record_or_file_input_refusal_cannot_land(self):
         self.enroll()
         for refusal in ("TASK_CHANGED", "BORROWED_RECORD", "FILE_BOUND_INPUT"):
