@@ -981,6 +981,8 @@ class Daemon:
             total = summary.setdefault("tree_provider", {"consulted": 0, "provider": 0, "git": 0, "reasons": {}})
             for key in ("consulted", "provider", "git"):
                 total[key] += receipt["tree_provider"][key]
+            if "unobserved" in receipt["tree_provider"]:
+                total["unobserved"] = total.get("unobserved", 0) + receipt["tree_provider"]["unobserved"]
             for reason, count in receipt["tree_provider"]["reasons"].items():
                 total["reasons"][reason] = total["reasons"].get(reason, 0) + count
         repaired: set[int] = set()

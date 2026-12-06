@@ -53,6 +53,7 @@ from typing import Callable
 from . import pr_surface
 from .admission_attempt import process_identity
 from .errors import RateLimited, ReadFailed, StopRequested, check_stop
+from .git import Step
 from .rules import choose_families, chunk
 from .tree_provider import reason_class
 
@@ -419,20 +420,51 @@ class Train:
 
     # ---- the merge step
 
-    def merge_step(self, acc: str, head: str, message: str):
-        """The union step, as always. With a tree provider, a step that git merged into a
-        new commit is also offered to the provider; its tree is used only when it is
-        git's own tree. Returns the step and, with a provider, what to record about it."""
+    @staticmethod
+    def _native_tree_required(head: str) -> bool:
+        """An address enrolls the head; only the configured provider receives its contents."""
+        project = os.environ.get("METON_MERGE_PROJECT")
+        if not project:
+            return False
+        if not head or head in (".", "..") or Path(head).name != head:
+            raise ReadFailed("NATIVE_MERGE_FAMILY_UNOBSERVED:HEAD")
+        address = Path(project) / "lines" / "merge-tree" / head / "DECISION.json"
+        try:
+            # A malformed or dangling address must not restore the optional fallback.
+            address.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            raise ReadFailed("NATIVE_MERGE_FAMILY_UNOBSERVED:" + type(error).__name__) from error
+        return True
+
+    def merge_step(self, acc: str, head: str, message: str, *, native_required: bool = False):
+        """Receive the provider beside Git's original step.
+
+        A native-family address requires that return, including for fast forwards.
+        Other heads retain the optional provider and its existing Git fallback.
+        """
+        try:
+            required = native_required or self._native_tree_required(head)
+        except ReadFailed as failure:
+            return Step("FAILED", reason=failure.reason), {}
+        if required and self.tree_provider is None:
+            return Step("FAILED", reason="NATIVE_MERGE_TREE_UNOBSERVED:PROVIDER_NOT_CONFIGURED"), {}
         step = self.git.union_step(acc, head, message)
-        if self.tree_provider is None or step.status != "CLEAN" or step.commit in (acc, head):
+        if step.status != "CLEAN" or (not required and
+                (self.tree_provider is None or step.commit in (acc, head))):
             return step, {}
         try:
-            proposed, reason = self.tree_provider.propose(head, acc)
-        except Exception as error:  # a provider failure is never a landing failure
+            proposed, reason = self.tree_provider.propose(head, acc, **({"required": True} if required else {}))
+        except Exception as error:
             proposed, reason = None, f"PROVIDER_FAILED:{type(error).__name__}"
         if reason is None and proposed != step.tree:
             reason = "PROVIDER_MISMATCH"
-        record = {"tree_source": "git" if reason else "provider"}
+        if required and reason is not None and not reason:
+            reason = "PROVIDER_READ_UNOBSERVED"
+        record = {"tree_source": "unobserved" if required and reason else "git" if reason else "provider"}
+        if required:
+            record["native_tree_required"] = True
         if reason:
             record["tree_provider"] = reason
             if proposed is not None:
@@ -440,10 +472,12 @@ class Train:
         with self.lock:
             counts = self.receipt["tree_provider"]
             counts["consulted"] += 1
-            counts[record["tree_source"]] += 1
+            counts[record["tree_source"]] = counts.get(record["tree_source"], 0) + 1
             if reason:
                 key = reason_class(reason)
                 counts["reasons"][key] = counts["reasons"].get(key, 0) + 1
+        if required and reason:
+            return Step("FAILED", reason="NATIVE_MERGE_TREE_UNOBSERVED:" + reason), record
         return step, record
 
     # ---- planning and gating
@@ -639,7 +673,8 @@ class Train:
                                observed=pull.get("head_sha"))
                     self._stop_family(family, index, "REQUEUED")
                     return False, rest
-                prepared, record = self.merge_step(current, row["head_sha"], f"Merge base into {row['head_ref']}")
+                prepared, record = self.merge_step(current, row["head_sha"], f"Merge base into {row['head_ref']}",
+                                                   native_required=planned.get("native_tree_required", False))
                 if prepared.status != "CLEAN" or prepared.tree != planned["tree"]:
                     self.alert("PREPARE_DIVERGED", family=family["id"], number=n, status=prepared.status,
                                planned=planned["tree"], prepared=prepared.tree)

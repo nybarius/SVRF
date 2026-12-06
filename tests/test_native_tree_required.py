@@ -1,0 +1,359 @@
+"""An enrolled merge step cannot proceed without its native provider's return."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from fakes import Admission, Clock, DaemonGitHub, DaemonRepo, FakeGate, FakeGitHub, FakeRepo, git
+from svrf.daemon import Daemon
+from svrf.git import RealGit
+from svrf.train import Train
+from svrf.tree_provider import TreeCommand
+from test_tree_provider import FakeProvider, train
+
+
+class NativeProvider(FakeProvider):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.requirements = []
+
+    def propose(self, ours, theirs, *, required=False):
+        self.requirements.append(required)
+        return super().propose(ours, theirs)
+
+
+class NativeTreeRequired(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.project = self.root / "project"
+        self.project.mkdir()
+        self.environment = patch.dict(os.environ, {"METON_MERGE_PROJECT": str(self.project)})
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+
+    def enroll(self, head="h11"):
+        address = self.project / "lines" / "merge-tree" / head / "DECISION.json"
+        address.parent.mkdir(parents=True, exist_ok=True)
+        address.write_text('{"task":"the-native-task","record":"the-native-record"}\n')
+        return address
+
+    def run_train(self, *, mode="same", provider=True):
+        repo = FakeRepo([11])
+        gh, gate = FakeGitHub(repo), FakeGate(repo)
+        supplied = NativeProvider(repo, mode) if provider else None
+        owner = train(repo, gh, gate, self.root / "receipts", tree_provider=supplied, max_rounds=1)
+        result = owner.run([11])
+        return repo, gh, gate, supplied, result
+
+    def assert_unpublished(self, repo, gh, gate, receipt):
+        self.assertEqual(gh.merged, [])
+        self.assertEqual(repo.pushes, [])
+        self.assertEqual(gate.trees, [])
+        self.assertEqual(receipt["holds"], [])
+        self.assertTrue(receipt["retry_later"])
+        self.assertIn("NATIVE_MERGE_TREE_UNOBSERVED", receipt["retry_later"][0]["reason"])
+
+    def test_an_enrolled_head_with_no_provider_cannot_plan_or_land(self):
+        self.enroll()
+        repo, gh, gate, _, receipt = self.run_train(provider=False)
+        self.assert_unpublished(repo, gh, gate, receipt)
+
+    def test_refusal_crash_and_wrong_tree_cannot_fall_back_for_an_enrolled_head(self):
+        self.enroll()
+        for mode in ("refuse", "fail", "wrong"):
+            with self.subTest(mode=mode):
+                repo, gh, gate, provider, receipt = self.run_train(mode=mode)
+                self.assert_unpublished(repo, gh, gate, receipt)
+                self.assertTrue(provider.calls)
+
+    def test_a_required_matching_tree_still_runs_the_original_git_step(self):
+        self.enroll()
+        repo = FakeRepo([11])
+        gh, gate = FakeGitHub(repo), FakeGate(repo)
+        provider = NativeProvider(repo)
+        owner = train(repo, gh, gate, self.root / "receipts", tree_provider=provider, max_rounds=1)
+        with patch.object(repo, "union_step", wraps=repo.union_step) as independent:
+            receipt = owner.run([11])
+        self.assertEqual(gh.merged, [11])
+        self.assertEqual(independent.call_count, 2)
+        self.assertEqual(len(provider.calls), 2)
+        self.assertEqual(provider.requirements, [True, True])
+        self.assertTrue(all(row["identity"] for row in receipt["merges"]))
+        self.assertEqual(receipt["tree_provider"]["git"], 0)
+
+    def test_a_native_refusal_at_landing_cannot_reuse_the_planning_return(self):
+        self.enroll()
+        repo = FakeRepo([11])
+        gh, gate = FakeGitHub(repo), FakeGate(repo)
+        provider = NativeProvider(repo)
+        propose = provider.propose
+        observed = []
+
+        def read(ours, theirs, *, required=False):
+            observed.append((ours, theirs))
+            if len(observed) == 1:
+                return propose(ours, theirs, required=required)
+            return None, "PROVIDER_EXIT:126:NATIVE_RECORD_CHANGED"
+
+        provider.propose = read
+        owner = train(repo, gh, gate, self.root / "receipts", tree_provider=provider, max_rounds=1)
+        receipt = owner.run([11])
+        self.assertEqual(gh.merged, [])
+        self.assertEqual(repo.pushes, [])
+        self.assertEqual(len(gate.trees), 1)
+        self.assertEqual(len(observed), 2)
+        self.assertTrue(any(row["alert"] == "PREPARE_DIVERGED" for row in receipt["alerts"]))
+
+    def test_an_address_removed_after_planning_still_requires_the_landing_read(self):
+        address = self.enroll()
+        repo = FakeRepo([11])
+        gh, gate = FakeGitHub(repo), FakeGate(repo)
+        provider = NativeProvider(repo)
+        propose = provider.propose
+        requirements = []
+
+        def read(ours, theirs, *, required=False):
+            requirements.append(required)
+            if len(requirements) == 1:
+                address.unlink()
+                return propose(ours, theirs, required=required)
+            if required:
+                return None, "PROVIDER_EXIT:126:NATIVE_MERGE_DOCUMENT_UNOBSERVED"
+            return propose(ours, theirs)
+
+        provider.propose = read
+        receipt = train(repo, gh, gate, self.root / "receipts",
+                        tree_provider=provider, max_rounds=1).run([11])
+        self.assertEqual(requirements, [True, True])
+        self.assertEqual((gh.merged, repo.pushes), ([], []))
+        self.assertEqual(len(gate.trees), 1)
+        self.assertTrue(any(row["alert"] == "PREPARE_DIVERGED" for row in receipt["alerts"]))
+
+    def test_a_changed_task_borrowed_record_or_file_input_refusal_cannot_land(self):
+        self.enroll()
+        for refusal in ("TASK_CHANGED", "BORROWED_RECORD", "FILE_BOUND_INPUT"):
+            with self.subTest(refusal=refusal):
+                repo = FakeRepo([11])
+                gh, gate = FakeGitHub(repo), FakeGate(repo)
+                provider = NativeProvider(repo)
+                provider.propose = lambda *_, **__: (None, "PROVIDER_EXIT:126:" + refusal)
+                receipt = train(repo, gh, gate, self.root / "receipts",
+                                tree_provider=provider, max_rounds=1).run([11])
+                self.assert_unpublished(repo, gh, gate, receipt)
+                self.assertIn(refusal, receipt["retry_later"][0]["reason"])
+
+    def test_a_malformed_or_nonregular_address_does_not_restore_fallback(self):
+        for kind in ("malformed", "directory", "dangling-link"):
+            with self.subTest(kind=kind):
+                address = self.enroll()
+                address.unlink()
+                if kind == "malformed":
+                    address.write_text("not a native decision\n")
+                elif kind == "directory":
+                    address.mkdir()
+                else:
+                    address.symlink_to("absent")
+                try:
+                    repo, gh, gate, _, receipt = self.run_train(mode="refuse")
+                    self.assert_unpublished(repo, gh, gate, receipt)
+                finally:
+                    address.rmdir() if kind == "directory" else address.unlink()
+
+    def test_an_unread_enrollment_is_not_an_absent_enrollment(self):
+        address = self.enroll()
+        original = Path.lstat
+
+        def lstat(path, *args, **kwargs):
+            if path == address:
+                raise PermissionError("address is unread")
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "lstat", lstat):
+            repo, gh, gate, _, receipt = self.run_train(mode="refuse")
+        self.assertEqual((gh.merged, repo.pushes, gate.trees), ([], [], []))
+        self.assertIn("NATIVE_MERGE_FAMILY_UNOBSERVED", receipt["retry_later"][0]["reason"])
+
+    def test_address_removal_during_the_git_read_cannot_restore_fallback(self):
+        address = self.enroll()
+        repo = FakeRepo([11])
+        gh, gate = FakeGitHub(repo), FakeGate(repo)
+        original = repo.union_step
+        provider = NativeProvider(repo)
+        optional = provider.propose
+        required_reads = []
+
+        def step(*args):
+            address.unlink(missing_ok=True)
+            return original(*args)
+
+        repo.union_step = step
+        def read(ours, theirs, *, required=False):
+            required_reads.append(required)
+            if required and not address.exists():
+                return None, "PROVIDER_EXIT:126:NATIVE_MERGE_DOCUMENT_UNOBSERVED"
+            return optional(ours, theirs, required=required)
+
+        provider.propose = read
+        receipt = train(repo, gh, gate, self.root / "receipts",
+                        tree_provider=provider, max_rounds=1).run([11])
+        self.assert_unpublished(repo, gh, gate, receipt)
+        self.assertEqual(required_reads, [True])
+
+    def test_a_provider_that_cannot_carry_the_requirement_cannot_land(self):
+        self.enroll()
+        repo = FakeRepo([11])
+        gh, gate = FakeGitHub(repo), FakeGate(repo)
+        receipt = train(repo, gh, gate, self.root / "receipts",
+                        tree_provider=FakeProvider(repo), max_rounds=1).run([11])
+        self.assert_unpublished(repo, gh, gate, receipt)
+
+    def test_the_enrollment_head_cannot_escape_its_address(self):
+        repo = FakeRepo([11])
+        owner = train(repo, FakeGitHub(repo), FakeGate(repo), self.root / "receipts")
+        with patch.object(repo, "union_step") as merge:
+            step, _ = owner.merge_step(repo.main, "../h11", "preview")
+        self.assertEqual(step.status, "FAILED")
+        self.assertIn("NATIVE_MERGE_FAMILY_UNOBSERVED", step.reason)
+        merge.assert_not_called()
+
+    def test_an_unenrolled_head_keeps_the_existing_fallback(self):
+        repo, gh, _, _, receipt = self.run_train(mode="refuse")
+        self.assertEqual(gh.merged, [11])
+        self.assertEqual(repo.tree(repo.main), "T0,11")
+        self.assertEqual(receipt["tree_provider"]["git"], 2)
+
+    def test_the_existing_round_receipt_retains_the_unobserved_read(self):
+        self.enroll()
+        repo = DaemonRepo([11])
+        gh, clock = DaemonGitHub(repo), Clock()
+        provider = NativeProvider(repo, "refuse")
+        daemon = Daemon(repo, gh, FakeGate(repo), Admission(), state_dir=self.root / "state",
+                        receipts=self.root / "receipts", clock=clock, sleep=clock.sleep,
+                        train_options={"poll_seconds": 0, "tree_provider": provider})
+        summary = daemon.tick()
+        self.assertEqual(summary["merged"], [])
+        self.assertEqual(summary["tree_provider"]["git"], 0)
+        self.assertEqual(summary["tree_provider"]["unobserved"], len(provider.calls))
+        self.assertTrue(summary["retry_later"])
+
+    def test_an_unset_project_keeps_the_existing_fallback(self):
+        self.enroll()
+        os.environ.pop("METON_MERGE_PROJECT")
+        _, gh, _, _, receipt = self.run_train(mode="refuse")
+        self.assertEqual(gh.merged, [11])
+        self.assertEqual(receipt["tree_provider"]["git"], 2)
+
+
+class NativeFastForward(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.project = self.root / "project"
+        self.project.mkdir()
+        environment = patch.dict(os.environ, {"METON_MERGE_PROJECT": str(self.project)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.work = self.root / "repo"
+        self.work.mkdir()
+        git(self.work, "init", "-q", "-b", "main")
+        (self.work / "a").write_text("base\n")
+        git(self.work, "add", "a")
+        git(self.work, "commit", "-qm", "base")
+        self.base = git(self.work, "rev-parse", "HEAD")
+        (self.work / "a").write_text("head\n")
+        git(self.work, "commit", "-qam", "head")
+        self.head = git(self.work, "rev-parse", "HEAD")
+        self.repo = RealGit(self.work)
+
+    def enroll(self, head):
+        address = self.project / "lines" / "merge-tree" / head / "DECISION.json"
+        address.parent.mkdir(parents=True, exist_ok=True)
+        address.write_text("{}\n")
+
+    def test_both_fast_forward_directions_require_a_provider(self):
+        for acc, head in ((self.base, self.head), (self.head, self.base)):
+            with self.subTest(acc=acc, head=head):
+                self.enroll(head)
+                owner = Train(self.repo, object(), object(), receipts=self.root / "receipts")
+                step, _ = owner.merge_step(acc, head, "preview")
+                self.assertEqual(step.status, "FAILED")
+                self.assertIsNone(step.commit)
+                self.assertIsNone(step.tree)
+                self.assertIn("NATIVE_MERGE_TREE_UNOBSERVED", step.reason)
+
+    def test_fast_forward_agreement_is_actually_read(self):
+        for acc, head in ((self.base, self.head), (self.head, self.base)):
+            with self.subTest(acc=acc, head=head):
+                self.enroll(head)
+                provider = type("Provider", (), {})()
+                calls = []
+
+                def propose(ours, theirs, *, required=False):
+                    self.assertTrue(required)
+                    calls.append((ours, theirs))
+                    return self.repo.tree(self.head), None
+
+                provider.propose = propose
+                owner = Train(self.repo, object(), object(), receipts=self.root / "receipts",
+                              tree_provider=provider)
+                step, record = owner.merge_step(acc, head, "preview")
+                self.assertEqual(step.status, "CLEAN")
+                self.assertEqual(step.commit, self.head)
+                self.assertEqual(calls, [(head, acc)])
+                self.assertEqual(record["tree_source"], "provider")
+
+    def test_fast_forward_refusal_has_no_git_fallback(self):
+        for acc, head in ((self.base, self.head), (self.head, self.base)):
+            with self.subTest(acc=acc, head=head):
+                self.enroll(head)
+                provider = type("Provider", (), {"propose": lambda *_, **__: (None, "PROVIDER_EXIT:126")})()
+                owner = Train(self.repo, object(), object(), receipts=self.root / "receipts",
+                              tree_provider=provider)
+                step, _ = owner.merge_step(acc, head, "preview")
+                self.assertEqual(step.status, "FAILED")
+                self.assertIsNone(step.commit)
+                self.assertIsNone(step.tree)
+
+    def test_the_command_receives_the_original_requirement_after_address_removal(self):
+        self.enroll(self.head)
+        address = self.project / "lines" / "merge-tree" / self.head / "DECISION.json"
+        expected = self.repo.tree(self.head)
+        provider = TreeCommand("the-native-receiver", self.work)
+        original = subprocess.Popen
+        observed = []
+
+        def launch(argv, *args, **kwargs):
+            if argv[:2] == [sys.executable, "-I"]:
+                address.unlink()
+                observed.append(kwargs["env"])
+                process = Mock()
+                process.returncode = 126
+                process.communicate.return_value = ("", "NATIVE_MERGE_DOCUMENT_UNOBSERVED\n")
+                return process
+            return original(argv, *args, **kwargs)
+
+        owner = Train(self.repo, object(), object(), receipts=self.root / "receipts",
+                      tree_provider=provider)
+        with patch("svrf.tree_provider.subprocess.Popen", side_effect=launch):
+            step, _ = owner.merge_step(self.base, self.head, "preview")
+        self.assertEqual(step.status, "FAILED")
+        self.assertIsNone(step.tree)
+        self.assertEqual(self.repo.tree(self.head), expected)
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(observed[0]["SVRF_NATIVE_TREE_REQUIRED"], "1")
+        self.assertEqual(observed[0]["SVRF_MERGE_OURS"], self.head)
+        self.assertEqual(observed[0]["SVRF_MERGE_THEIRS"], self.base)
+
+
+if __name__ == "__main__":
+    unittest.main()
+

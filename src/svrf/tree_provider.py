@@ -5,12 +5,15 @@ request's head merged with the base or the fold so far), it is run in the train'
 with the step's sides and merge bases in its environment, and prints the tree it would
 produce. The train always computes git's own merge tree as well and uses the proposed
 tree only when it is the identical tree; this module only runs the command and reads its
-answer. Nothing here can fail a landing: every failure is a reason, never an exception.
+answer. Failures return a reason; the train's original consumer decides whether
+the provider is optional or required for this head.
 
     SVRF_MERGE_OURS     the pull request's head (git's "ours")
     SVRF_MERGE_THEIRS   the base, or the fold so far (git's "theirs")
     SVRF_MERGE_BASES    their merge bases (`git merge-base --all`), space separated
     SVRF_CLONE          the clone the command runs in (also its working directory)
+    SVRF_NATIVE_TREE_REQUIRED  1 when an enrolled head requires its native return;
+                               the command must not substitute its legacy path
 """
 
 from __future__ import annotations
@@ -45,13 +48,22 @@ class TreeCommand:
             return None
         return done.stdout.split()
 
-    def propose(self, ours: str, theirs: str) -> tuple[str | None, str | None]:
-        """(tree, None) when the command printed a tree id, else (None, reason)."""
+    def propose(self, ours: str, theirs: str, *, required: bool = False) -> tuple[str | None, str | None]:
+        """(tree, None) when the command printed a tree id, else (None, reason).
+
+        A required call carries that fact to the receiver even if its address moves.
+        """
         bases = self._merge_bases(ours, theirs)
         if bases is None:
             return None, "MERGE_BASES_UNREAD"
         env = {**os.environ, "SVRF_MERGE_OURS": ours, "SVRF_MERGE_THEIRS": theirs,
                "SVRF_MERGE_BASES": " ".join(bases), "SVRF_CLONE": str(self.root)}
+        # Enrollment was already observed by the consumer. A disappearing address
+        # must not let the command choose its optional legacy route.
+        if required:
+            env["SVRF_NATIVE_TREE_REQUIRED"] = "1"
+        else:
+            env.pop("SVRF_NATIVE_TREE_REQUIRED", None)
         try:
             # The original family owner retains detached readers through return
             # and timeout cleanup, even after the command leader has exited.
