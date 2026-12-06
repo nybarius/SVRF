@@ -422,16 +422,16 @@ class Train:
 
     @staticmethod
     def _native_tree_required(head: str) -> bool:
-        """An address enrolls the head; only the configured provider receives its contents."""
+        """The head directory enrolls it; only the provider receives an occurrence's address."""
         project = os.environ.get("METON_MERGE_PROJECT")
         if not project:
             return False
         if not head or head in (".", "..") or Path(head).name != head:
             raise ReadFailed("NATIVE_MERGE_FAMILY_UNOBSERVED:HEAD")
-        address = Path(project) / "lines" / "merge-tree" / head / "DECISION.json"
+        enrollment = Path(project) / "lines" / "merge-tree" / head
         try:
-            # A malformed or dangling address must not restore the optional fallback.
-            address.lstat()
+            # A malformed or dangling enrollment must not restore the optional fallback.
+            enrollment.lstat()
         except FileNotFoundError:
             return False
         except OSError as error:

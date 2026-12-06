@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -66,6 +67,33 @@ class NativeTreeRequired(unittest.TestCase):
         repo, gh, gate, _, receipt = self.run_train(provider=False)
         self.assert_unpublished(repo, gh, gate, receipt)
 
+    def test_an_empty_enrollment_directory_requires_the_native_provider(self):
+        enrollment = self.project / "lines" / "merge-tree" / "h11"
+        enrollment.mkdir(parents=True)
+        for mode in ("absent", "refuse", "fail", "wrong"):
+            with self.subTest(mode=mode):
+                repo, gh, gate, provider, receipt = self.run_train(mode=mode, provider=mode != "absent")
+                self.assert_unpublished(repo, gh, gate, receipt)
+                if provider is not None:
+                    self.assertEqual(provider.requirements, [True])
+
+    def test_a_tuple_address_alone_requires_the_native_provider(self):
+        enrollment = self.project / "lines" / "merge-tree" / "h11"
+        address = enrollment / "c0" / "h11" / "c0" / "DECISION.json"
+        address.parent.mkdir(parents=True)
+        address.write_text('{"task":"the-native-task","record":"the-native-record"}\n')
+        self.assertFalse((enrollment / "DECISION.json").exists())
+        for mode in ("absent", "refuse", "fail", "wrong"):
+            with self.subTest(mode=mode):
+                repo, gh, gate, provider, receipt = self.run_train(mode=mode, provider=mode != "absent")
+                self.assert_unpublished(repo, gh, gate, receipt)
+                if provider is not None:
+                    self.assertEqual(provider.requirements, [True])
+        _, gh, _, provider, receipt = self.run_train()
+        self.assertEqual(gh.merged, [11])
+        self.assertEqual(provider.requirements, [True, True])
+        self.assertEqual(receipt["tree_provider"]["git"], 0)
+
     def test_refusal_crash_and_wrong_tree_cannot_fall_back_for_an_enrolled_head(self):
         self.enroll()
         for mode in ("refuse", "fail", "wrong"):
@@ -112,7 +140,7 @@ class NativeTreeRequired(unittest.TestCase):
         self.assertEqual(len(observed), 2)
         self.assertTrue(any(row["alert"] == "PREPARE_DIVERGED" for row in receipt["alerts"]))
 
-    def test_an_address_removed_after_planning_still_requires_the_landing_read(self):
+    def test_an_enrollment_removed_after_planning_still_requires_the_landing_read(self):
         address = self.enroll()
         repo = FakeRepo([11])
         gh, gate = FakeGitHub(repo), FakeGate(repo)
@@ -123,7 +151,7 @@ class NativeTreeRequired(unittest.TestCase):
         def read(ours, theirs, *, required=False):
             requirements.append(required)
             if len(requirements) == 1:
-                address.unlink()
+                shutil.rmtree(address.parent)
                 return propose(ours, theirs, required=required)
             if required:
                 return None, "PROVIDER_EXIT:126:NATIVE_MERGE_DOCUMENT_UNOBSERVED"
@@ -137,7 +165,7 @@ class NativeTreeRequired(unittest.TestCase):
         self.assertEqual(len(gate.trees), 1)
         self.assertTrue(any(row["alert"] == "PREPARE_DIVERGED" for row in receipt["alerts"]))
 
-    def test_address_removal_cannot_restore_fallback_in_the_next_round(self):
+    def test_enrollment_removal_cannot_restore_fallback_in_the_next_round(self):
         address = self.enroll()
         repo = FakeRepo([11])
         gh, gate = FakeGitHub(repo), FakeGate(repo)
@@ -148,7 +176,7 @@ class NativeTreeRequired(unittest.TestCase):
         def read(ours, theirs, *, required=False):
             requirements.append(required)
             if len(requirements) == 1:
-                address.unlink()
+                shutil.rmtree(address.parent)
                 return original(ours, theirs, required=required)
             return None, "PROVIDER_EXIT:126:NATIVE_MERGE_DOCUMENT_UNOBSERVED"
 
@@ -173,7 +201,7 @@ class NativeTreeRequired(unittest.TestCase):
             if ours == "h11":
                 requirements.append(required)
                 if len(requirements) == 1:
-                    address.unlink()
+                    shutil.rmtree(address.parent)
                 else:
                     return None, "PROVIDER_EXIT:126:NATIVE_MERGE_DOCUMENT_UNOBSERVED"
             return original(ours, theirs, required=required)
@@ -196,7 +224,7 @@ class NativeTreeRequired(unittest.TestCase):
         owner.snapshot([11])
         original = owner.plan([11], repo.main)
         self.assertTrue(original["steps"][0]["native_tree_required"])
-        address.unlink()
+        shutil.rmtree(address.parent)
         changed = repo._new({0, 11, 99}, ("h11",))
         repo.heads[11] = repo.branches["pr-11"] = changed
         provider.mode = "refuse"
@@ -208,7 +236,7 @@ class NativeTreeRequired(unittest.TestCase):
         self.assertNotIn("native_tree_required", family["steps"][0])
         self.assertNotIn("native_tree_head", owner.receipt["prs"]["11"])
 
-    def _restart_after_native_address_removal(self, *, disable=False):
+    def _restart_after_native_enrollment_removal(self, *, disable=False):
         address = self.enroll()
         repo = DaemonRepo([11])
         gh, clock = DaemonGitHub(repo), Clock()
@@ -219,7 +247,7 @@ class NativeTreeRequired(unittest.TestCase):
         def read(ours, theirs, *, required=False):
             requirements.append(required)
             if len(requirements) == 1:
-                address.unlink()
+                shutil.rmtree(address.parent)
                 return original(ours, theirs, required=required)
             return None, "PROVIDER_EXIT:126:NATIVE_MERGE_DOCUMENT_UNOBSERVED"
 
@@ -242,7 +270,7 @@ class NativeTreeRequired(unittest.TestCase):
         return repo, gh, requirements, second
 
     def test_a_restarted_daemon_receives_the_exact_head_requirement_from_its_receipt(self):
-        repo, gh, requirements, summary = self._restart_after_native_address_removal()
+        repo, gh, requirements, summary = self._restart_after_native_enrollment_removal()
         self.assertEqual((gh.merged, repo.pushes), ([], []))
         self.assertGreaterEqual(len(requirements), 3)
         self.assertTrue(all(requirements), requirements)
@@ -250,7 +278,7 @@ class NativeTreeRequired(unittest.TestCase):
         self.assertIn(11, summary["retry_later"])
 
     def test_disabling_the_native_project_preserves_the_original_route_after_restart(self):
-        repo, gh, requirements, summary = self._restart_after_native_address_removal(disable=True)
+        repo, gh, requirements, summary = self._restart_after_native_enrollment_removal(disable=True)
         self.assertEqual(gh.merged, [11])
         self.assertTrue(repo.pushes)
         self.assertEqual(requirements, [True, True, False, False])
@@ -291,8 +319,8 @@ class NativeTreeRequired(unittest.TestCase):
         original = Path.lstat
 
         def lstat(path, *args, **kwargs):
-            if path == address:
-                raise PermissionError("address is unread")
+            if path == address.parent:
+                raise PermissionError("enrollment is unread")
             return original(path, *args, **kwargs)
 
         with patch.object(Path, "lstat", lstat):
@@ -300,7 +328,23 @@ class NativeTreeRequired(unittest.TestCase):
         self.assertEqual((gh.merged, repo.pushes, gate.trees), ([], [], []))
         self.assertIn("NATIVE_MERGE_FAMILY_UNOBSERVED", receipt["retry_later"][0]["reason"])
 
-    def test_address_removal_during_the_git_read_cannot_restore_fallback(self):
+    def test_a_non_directory_enrollment_does_not_restore_fallback(self):
+        enrollment = self.project / "lines" / "merge-tree" / "h11"
+        enrollment.parent.mkdir(parents=True)
+        for kind in ("file", "dangling-link"):
+            with self.subTest(kind=kind):
+                if kind == "file":
+                    enrollment.write_text("not an enrollment directory\n")
+                else:
+                    enrollment.symlink_to("absent")
+                try:
+                    repo, gh, gate, _, receipt = self.run_train(mode="refuse")
+                    self.assertEqual((gh.merged, repo.pushes, gate.trees), ([], [], []))
+                    self.assertIn("NATIVE_MERGE_", receipt["retry_later"][0]["reason"])
+                finally:
+                    enrollment.unlink()
+
+    def test_enrollment_removal_during_the_git_read_cannot_restore_fallback(self):
         address = self.enroll()
         repo = FakeRepo([11])
         gh, gate = FakeGitHub(repo), FakeGate(repo)
@@ -310,13 +354,14 @@ class NativeTreeRequired(unittest.TestCase):
         required_reads = []
 
         def step(*args):
-            address.unlink(missing_ok=True)
+            if address.parent.exists():
+                shutil.rmtree(address.parent)
             return original(*args)
 
         repo.union_step = step
         def read(ours, theirs, *, required=False):
             required_reads.append(required)
-            if required and not address.exists():
+            if required and not address.parent.exists():
                 return None, "PROVIDER_EXIT:126:NATIVE_MERGE_DOCUMENT_UNOBSERVED"
             return optional(ours, theirs, required=required)
 
@@ -442,7 +487,7 @@ class NativeFastForward(unittest.TestCase):
                 self.assertIsNone(step.commit)
                 self.assertIsNone(step.tree)
 
-    def test_the_command_receives_the_original_requirement_after_address_removal(self):
+    def test_the_command_receives_the_original_requirement_after_enrollment_removal(self):
         self.enroll(self.head)
         address = self.project / "lines" / "merge-tree" / self.head / "DECISION.json"
         expected = self.repo.tree(self.head)
@@ -452,7 +497,7 @@ class NativeFastForward(unittest.TestCase):
 
         def launch(argv, *args, **kwargs):
             if argv[:2] == [sys.executable, "-I"]:
-                address.unlink()
+                shutil.rmtree(address.parent)
                 observed.append(kwargs["env"])
                 process = Mock()
                 process.returncode = 126
