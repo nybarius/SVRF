@@ -23,9 +23,11 @@ class NativeProvider(FakeProvider):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.requirements = []
+        self.prepared_commits = []
 
-    def propose(self, ours, theirs, *, required=False):
+    def propose(self, ours, theirs, *, required=False, prepared_commit=None):
         self.requirements.append(required)
+        self.prepared_commits.append(prepared_commit)
         return super().propose(ours, theirs)
 
 
@@ -117,6 +119,25 @@ class NativeTreeRequired(unittest.TestCase):
         self.assertTrue(all(row["identity"] for row in receipt["merges"]))
         self.assertEqual(receipt["tree_provider"]["git"], 0)
 
+    def test_each_required_provider_receives_its_original_prepared_commit(self):
+        self.enroll()
+        repo = FakeRepo([11])
+        provider = NativeProvider(repo)
+        owner = train(repo, FakeGitHub(repo), FakeGate(repo), self.root / "receipts",
+                      tree_provider=provider, max_rounds=1)
+        original = repo.union_step
+        prepared = []
+
+        def observe(*args, **kwargs):
+            step = original(*args, **kwargs)
+            prepared.append(step.commit)
+            return step
+
+        with patch.object(repo, "union_step", side_effect=observe):
+            owner.run([11])
+        self.assertEqual(len(prepared), 2)
+        self.assertEqual(provider.prepared_commits, prepared)
+
     def test_a_native_refusal_at_landing_cannot_reuse_the_planning_return(self):
         self.enroll()
         repo = FakeRepo([11])
@@ -125,10 +146,10 @@ class NativeTreeRequired(unittest.TestCase):
         propose = provider.propose
         observed = []
 
-        def read(ours, theirs, *, required=False):
+        def read(ours, theirs, *, required=False, prepared_commit=None):
             observed.append((ours, theirs))
             if len(observed) == 1:
-                return propose(ours, theirs, required=required)
+                return propose(ours, theirs, required=required, prepared_commit=prepared_commit)
             return None, "PROVIDER_EXIT:126:NATIVE_RECORD_CHANGED"
 
         provider.propose = read
@@ -148,11 +169,11 @@ class NativeTreeRequired(unittest.TestCase):
         propose = provider.propose
         requirements = []
 
-        def read(ours, theirs, *, required=False):
+        def read(ours, theirs, *, required=False, prepared_commit=None):
             requirements.append(required)
             if len(requirements) == 1:
                 shutil.rmtree(address.parent)
-                return propose(ours, theirs, required=required)
+                return propose(ours, theirs, required=required, prepared_commit=prepared_commit)
             if required:
                 return None, "PROVIDER_EXIT:126:NATIVE_MERGE_DOCUMENT_UNOBSERVED"
             return propose(ours, theirs)
@@ -173,11 +194,11 @@ class NativeTreeRequired(unittest.TestCase):
         original = provider.propose
         requirements = []
 
-        def read(ours, theirs, *, required=False):
+        def read(ours, theirs, *, required=False, prepared_commit=None):
             requirements.append(required)
             if len(requirements) == 1:
                 shutil.rmtree(address.parent)
-                return original(ours, theirs, required=required)
+                return original(ours, theirs, required=required, prepared_commit=prepared_commit)
             return None, "PROVIDER_EXIT:126:NATIVE_MERGE_DOCUMENT_UNOBSERVED"
 
         provider.propose = read
@@ -197,14 +218,14 @@ class NativeTreeRequired(unittest.TestCase):
         original = provider.propose
         requirements = []
 
-        def read(ours, theirs, *, required=False):
+        def read(ours, theirs, *, required=False, prepared_commit=None):
             if ours == "h11":
                 requirements.append(required)
                 if len(requirements) == 1:
                     shutil.rmtree(address.parent)
                 else:
                     return None, "PROVIDER_EXIT:126:NATIVE_MERGE_DOCUMENT_UNOBSERVED"
-            return original(ours, theirs, required=required)
+            return original(ours, theirs, required=required, prepared_commit=prepared_commit)
 
         provider.propose = read
         receipt = train(repo, gh, gate, self.root / "receipts",
@@ -244,11 +265,11 @@ class NativeTreeRequired(unittest.TestCase):
         original = provider.propose
         requirements = []
 
-        def read(ours, theirs, *, required=False):
+        def read(ours, theirs, *, required=False, prepared_commit=None):
             requirements.append(required)
             if len(requirements) == 1:
                 shutil.rmtree(address.parent)
-                return original(ours, theirs, required=required)
+                return original(ours, theirs, required=required, prepared_commit=prepared_commit)
             return None, "PROVIDER_EXIT:126:NATIVE_MERGE_DOCUMENT_UNOBSERVED"
 
         provider.propose = read
@@ -359,11 +380,11 @@ class NativeTreeRequired(unittest.TestCase):
             return original(*args)
 
         repo.union_step = step
-        def read(ours, theirs, *, required=False):
+        def read(ours, theirs, *, required=False, prepared_commit=None):
             required_reads.append(required)
             if required and not address.parent.exists():
                 return None, "PROVIDER_EXIT:126:NATIVE_MERGE_DOCUMENT_UNOBSERVED"
-            return optional(ours, theirs, required=required)
+            return optional(ours, theirs, required=required, prepared_commit=prepared_commit)
 
         provider.propose = read
         receipt = train(repo, gh, gate, self.root / "receipts",
@@ -461,8 +482,9 @@ class NativeFastForward(unittest.TestCase):
                 provider = type("Provider", (), {})()
                 calls = []
 
-                def propose(ours, theirs, *, required=False):
+                def propose(ours, theirs, *, required=False, prepared_commit=None):
                     self.assertTrue(required)
+                    self.assertEqual(prepared_commit, self.head)
                     calls.append((ours, theirs))
                     return self.repo.tree(self.head), None
 
@@ -516,6 +538,28 @@ class NativeFastForward(unittest.TestCase):
         self.assertEqual(observed[0]["SVRF_NATIVE_TREE_REQUIRED"], "1")
         self.assertEqual(observed[0]["SVRF_MERGE_OURS"], self.head)
         self.assertEqual(observed[0]["SVRF_MERGE_THEIRS"], self.base)
+        self.assertEqual(observed[0]["SVRF_MERGE_PREPARED_COMMIT"], self.head)
+
+
+class PreparedCommitTransport(unittest.TestCase):
+    def test_only_the_supplied_commit_reaches_the_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            provider = TreeCommand("native-receiver", directory)
+            for prepared in (None, "a" * 40):
+                with self.subTest(prepared=prepared):
+                    process = Mock()
+                    process.returncode = 0
+                    process.communicate.return_value = ("b" * 40 + "\n", "")
+                    with patch.dict(os.environ, {"SVRF_MERGE_PREPARED_COMMIT": "foreign"}), \
+                            patch.object(provider, "_merge_bases", return_value=["base"]), \
+                            patch("svrf.tree_provider.subprocess.Popen", return_value=process) as launch:
+                        result = provider.propose("ours", "theirs", prepared_commit=prepared)
+                    self.assertEqual(result, ("b" * 40, None))
+                    environment = launch.call_args.kwargs["env"]
+                    if prepared is None:
+                        self.assertNotIn("SVRF_MERGE_PREPARED_COMMIT", environment)
+                    else:
+                        self.assertEqual(environment["SVRF_MERGE_PREPARED_COMMIT"], prepared)
 
 
 if __name__ == "__main__":
