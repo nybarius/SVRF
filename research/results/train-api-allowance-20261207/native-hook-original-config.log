@@ -1,0 +1,8 @@
+test_minimal_config_has_safe_defaults (test_config_cli.Config.test_minimal_config_has_safe_defaults) ... ok
+test_unknown_keys_are_refused (test_config_cli.Config.test_unknown_keys_are_refused) ... ok
+test_reland_is_wired_from_the_admission_command_even_with_the_built_in_check_off (test_config_cli.Config.test_reland_is_wired_from_the_admission_command_even_with_the_built_in_check_off) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.002s
+
+OK

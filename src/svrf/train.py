@@ -54,6 +54,7 @@ from . import pr_surface
 from .admission_attempt import process_identity
 from .errors import RateLimited, ReadFailed, StopRequested, check_stop
 from .rules import choose_families, chunk
+from .rate_decision import receive_budget
 from .tree_provider import reason_class
 
 SCHEMA = "svrf.receipt/1"
@@ -127,6 +128,7 @@ class Train:
                  comment: bool = True, is_union: Callable[[str], bool] = lambda p: False,
                  pr_comments: bool = True, status_checks: bool = True, dashboard_url: str = "",
                  hold_label: str = "train:hold", tree_provider=None, on_receipt=None, landing_decision=None,
+                 rate_decision=None,
                  stop_requested: Callable[[], bool] = lambda: False,
                  between: Callable[[], None] | None = None, between_seconds: float = 15):
         self.git, self.gh, self.gate = git, github, gate
@@ -134,6 +136,7 @@ class Train:
         self.between, self.between_seconds = between, between_seconds
         self.on_receipt, self._projection_facts = on_receipt, None
         self.landing_decision = landing_decision
+        self.rate_decision = rate_decision
         self.event_owner = process_identity(os.getpid())
         self.jobs, self.memory = max(1, jobs), memory
         self.family_cap = max(1, family_cap)
@@ -404,18 +407,44 @@ class Train:
 
     def rate_guard(self) -> None:
         """Before a round: pause while any GitHub budget is below the floor."""
-        for _ in range(self.rate_retries):
+        for attempt in range(self.rate_retries):
             try:
                 budget = self.gh.rate_limit()
             except ReadFailed as failure:
+                if self.rate_decision is not None:
+                    self.receipt.setdefault("rate_decisions", [])
+                    for result in receive_budget(self.rate_decision, None, self.rate_floor,
+                                                 attempt + 1 < self.rate_retries, read_failure=failure.reason):
+                        self._add("rate_decisions", result)
+                    if result["disposition"] == 0:
+                        return
+                    if result["disposition"] == 2:
+                        raise ReadFailed("RATE_BUDGET_UNOBSERVED:RETRIES_EXHAUSTED")
                 self._wait_until(self.clock() + 60, failure.reason)
                 continue
-            low = [(k, v) for k, v in sorted(budget.items()) if int(v.get("remaining", 0)) < self.rate_floor]
+            if self.rate_decision is None:
+                low = [(k, v) for k, v in sorted(budget.items()) if int(v.get("remaining", 0)) < self.rate_floor]
+            else:
+                self.receipt.setdefault("rate_decisions", [])
+                for result in receive_budget(self.rate_decision, budget, self.rate_floor,
+                                             attempt + 1 < self.rate_retries):
+                    self._add("rate_decisions", result)
+                if result["disposition"] == 0:
+                    return
+                if result["disposition"] == 2:
+                    raise ReadFailed("RATE_BUDGET_UNOBSERVED:RETRIES_EXHAUSTED")
+                source = result["source"]
+                if not source["observed"]:
+                    self._wait_until(self.clock() + 60, source["read_failure"])
+                    continue
+                resource = source["resource"]
+                low = [(resource, budget[resource])]
             if not low:
                 return
             kind, value = low[0]
             self._wait_until(float(value.get("reset", self.clock() + 300)),
                              f"RATE_FLOOR:{kind}:{value.get('remaining')}<{self.rate_floor}")
+        raise ReadFailed("RATE_BUDGET_UNOBSERVED:RETRIES_EXHAUSTED")
 
     # ---- the merge step
 

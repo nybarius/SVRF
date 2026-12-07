@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fakes import UNION, Clock, FakeGate, FakeGitHub, FakeRepo, git, is_union
 
@@ -160,6 +161,53 @@ class TrainRuns(unittest.TestCase):
                         rate_floor=200, poll_seconds=0).run([33])
         self.assertEqual(gh.merged, [33])
         self.assertEqual(receipt["rate_waits"][0]["reason"], "RATE_FLOOR:graphql:10<200")
+
+    def test_exhausted_allowance_reads_never_list_gate_or_land(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                clock = Clock()
+                repo = FakeRepo([34])
+                gh, gate = FakeGitHub(repo, clock=clock), FakeGate(repo)
+
+                def budget():
+                    if missing:
+                        raise ReadFailed("RATE_BUDGET_UNOBSERVED")
+                    return {"core": {"remaining": 0, "reset": clock() + 30}}
+
+                with patch.object(gh, "rate_limit", side_effect=budget) as read, \
+                        patch.object(gh, "snapshot", wraps=gh.snapshot) as listing:
+                    receipt = train(repo, gh, gate, self.tmp, clock=clock,
+                                    rate_retries=3, rate_floor=200).run([34])
+                self.assertEqual(read.call_count, 3)
+                listing.assert_not_called()
+                self.assertEqual(repo.fetches, 0)
+                self.assertEqual(gate.trees, [])
+                self.assertEqual(repo.pushes, [])
+                self.assertEqual(gh.merged, [])
+                self.assertEqual(receipt["holds"], [])
+                self.assertEqual(len(receipt["rate_waits"]), 3)
+                self.assertTrue(any(row["alert"] == "RUN_UNREAD" and
+                                    row["reason"] == "RATE_BUDGET_UNOBSERVED:RETRIES_EXHAUSTED"
+                                    for row in receipt["alerts"]))
+                reason = "RATE_BUDGET_UNOBSERVED" if missing else "RATE_FLOOR:core:0<200"
+                self.assertEqual([row["reason"] for row in receipt["rate_waits"]], [reason] * 3)
+
+    def test_allowance_attained_on_the_last_read_can_land(self):
+        clock = Clock()
+        repo = FakeRepo([35])
+        gh, gate = FakeGitHub(repo, clock=clock), FakeGate(repo)
+        observations = [{"core": {"remaining": amount, "reset": clock() + 30}}
+                        for amount in (0, 0, 200)]
+        with patch.object(gh, "rate_limit", side_effect=observations) as read, \
+                patch.object(gh, "snapshot", wraps=gh.snapshot) as listing:
+            receipt = train(repo, gh, gate, self.tmp, clock=clock,
+                            rate_retries=3, rate_floor=200).run([35])
+        self.assertEqual(read.call_count, 3)
+        listing.assert_called_once()
+        self.assertEqual(gh.merged, [35])
+        self.assertEqual(len(gate.trees), 1)
+        self.assertEqual(len(receipt["rate_waits"]), 2)
+        self.assertEqual(receipt["holds"], [])
 
     def test_a_failed_merge_read_is_retried_later_not_held(self):
         repo = FakeRepo([41, 42])

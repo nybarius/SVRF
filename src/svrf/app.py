@@ -67,6 +67,16 @@ def build(config: Config, *, github=None, dry_run: bool = False, clock=None, sle
     if config.merge.tree_command:
         train_options["tree_provider"] = TreeCommand(config.merge.tree_command, config.clone,
                                                      timeout=config.merge.tree_timeout_seconds)
+    if config.train.rate_decision_driver:
+        try:
+            module, factory = config.train.rate_decision_driver.split(":", 1)
+            rate_decision = getattr(importlib.import_module(module), factory)(config)
+            if not callable(rate_decision):
+                raise TypeError("driver must return a callable allowance receiver")
+            extra["rate_decision"] = rate_decision
+            train_options["rate_decision"] = rate_decision
+        except (ImportError, AttributeError, TypeError, ValueError) as exc:
+            raise ConfigError(f"rate decision driver unavailable: {exc}") from exc
     if config.demand_driver:
         try:
             module, factory = config.demand_driver.split(":", 1)

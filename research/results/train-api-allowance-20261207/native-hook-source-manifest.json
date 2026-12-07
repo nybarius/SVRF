@@ -1,0 +1,192 @@
+{
+  "source_commit": "e2503c95a71b3f30fdca0ebfb36f646ca4271559",
+  "python": "3.12.16 (main, Oct 26 2026, 14:08:45) [Clang 23.1.3 ]",
+  "changed": [
+    {
+      "path": "src/svrf/app.py",
+      "bytes": 6048,
+      "sha256": "0fae2eaefc621c53a2b80f1bfa9782914c18c805b2f2480dc08f8251ef582ebb",
+      "git_blob": "c2e0bdc4f85baebeb84afef2db2c92672491e167",
+      "original_git_blob": "9c0402942147044e69cbb93b1e7bb5f3d9abf11e"
+    },
+    {
+      "path": "src/svrf/config.py",
+      "bytes": 10332,
+      "sha256": "39c18102809c9305c83f5359b544a0486eac30ff592a4f373a148fd9654e77d3",
+      "git_blob": "6d4203460353880bf0c1c6ba4b0b42d7265a9497",
+      "original_git_blob": "05f5e5aa44a327e42c5510a980ef25ea6062b774"
+    },
+    {
+      "path": "src/svrf/daemon.py",
+      "bytes": 84477,
+      "sha256": "c23becdf88a4707825e23b61606881c2911149ea94e1474aea6ecbbc72f6456c",
+      "git_blob": "543704a27f5bc46ab7791eb8aa049ebd807c2f51",
+      "original_git_blob": "3c6b6cae0598c6678f48ec7147587e99bd6658d1"
+    },
+    {
+      "path": "src/svrf/rate_decision.py",
+      "bytes": 2716,
+      "sha256": "2bf6b30034d9d4b7131c88a7a413356ae8fc680ec39704bcb6509b2c429b559e",
+      "git_blob": "5c37e5e05f3b3f8bd4e4525acf9eb7afb781fe50",
+      "original_git_blob": null
+    },
+    {
+      "path": "src/svrf/train.py",
+      "bytes": 55044,
+      "sha256": "32beaa8e944fa9b8022cf1598f3d17198769e738eea57e0b87e371b1b609b473",
+      "git_blob": "2b2ac80976878b4bc28e17464fb4b788fcce1d11",
+      "original_git_blob": "e4db43ef037efbe70a113756e8e3a542b6a7ec86"
+    },
+    {
+      "path": "tests/test_rate_decision.py",
+      "bytes": 13921,
+      "sha256": "dba20e85fd29a9d324b1e14a4fe44ee4fbbf5059f32f695b66fd84b1d0e61c48",
+      "git_blob": "9fed4a702cd021684465e82ed0a6a93c3d120d52",
+      "original_git_blob": null
+    },
+    {
+      "path": "tests/test_train.py",
+      "bytes": 28978,
+      "sha256": "7aec8f43c05e6e6cb091569f028acc0928a5ffcadf694e0be1fa0ccf8e08dd2d",
+      "git_blob": "1acb030ef95f44ea2be96045fc7f36e39728e7ca",
+      "original_git_blob": "ab102ba2c2125caba804225137790d9c96fe330e"
+    }
+  ],
+  "unchanged_support": [
+    {
+      "path": "src/svrf/errors.py",
+      "git_blob": "182a6e58d4c1962b2e24fb7f308749edf79e03a0",
+      "sha256": "0f9336101865b0ffa9107030f6732bc35d95ec44fa9f5d045e48de1963e0137d"
+    },
+    {
+      "path": "src/svrf/admission.py",
+      "git_blob": "0a8b7da3f6082a4c7efae25ee8ce6a7f4c80a1ec",
+      "sha256": "d9247849df0789d11709fb570a9c32b875eb424a262f8b64a8f781a38e915754"
+    },
+    {
+      "path": "src/svrf/tree_provider.py",
+      "git_blob": "330535982033b30a4ece78aee85bf8cbebe12bbe",
+      "sha256": "56cce5dc8e550197edd418510a49c38afa352cf9c02edfbd0c9c5c03bf4bcf0b"
+    },
+    {
+      "path": "src/svrf/rules.py",
+      "git_blob": "fc38f48f6f40a6328b5e080c53e58db0a6f6fa72",
+      "sha256": "81d6dcbb6492276e0beb5e27cbaa5a3778c615ee1a09a2f8b07c0b91cce977ab"
+    },
+    {
+      "path": "src/svrf/localhub.py",
+      "git_blob": "12a836f008080852c35042e13f0b8cc7d1ec7a15",
+      "sha256": "10f697af826ffe60f109371bcb16320b8e86f1c710faaa91a095f5cc9c756e22"
+    },
+    {
+      "path": "src/svrf/cli.py",
+      "git_blob": "7c947e39a5956d7adcf810542d2672ec77ffb6e7",
+      "sha256": "c31e6ed20a1c5a28c2579471bc8f900be35ad8acd97dd540cb9e33e763456c55"
+    },
+    {
+      "path": "src/svrf/locks.py",
+      "git_blob": "2fe0afd07a0a0dbd236580fd3d8b63bc1fe32680",
+      "sha256": "c15cd5f20778886d0c881d47969a0127e095c05214e77af985d7f8fab62193c3"
+    },
+    {
+      "path": "src/svrf/github.py",
+      "git_blob": "156eeedaa1d04004e490ef86de0ee9a09043108d",
+      "sha256": "81aaa5cc038def66033c95ab7d8352c5bae71f7c0bc1c8865861c76389ed2a32"
+    },
+    {
+      "path": "src/svrf/pr_surface.py",
+      "git_blob": "d4e89d99c6b9567d3b90408833a12c05904c07c7",
+      "sha256": "9e5d938165b233c6468787926c51c3e4a2e7c2b1f8177a581bc09d1b501046ca"
+    },
+    {
+      "path": "src/svrf/__init__.py",
+      "git_blob": "b9f22bf4d2e96bd0cb4824d9be1fb43a1941f6b5",
+      "sha256": "44acef6593d4a1f5aa12499db286fd0ba3ff88b9188be27c129917810dab78bb"
+    },
+    {
+      "path": "src/svrf/git.py",
+      "git_blob": "c7d54b99411638c3a661a0c4719d59efe020f9ec",
+      "sha256": "0ff508110068fbf9f166266fa09f58e9ebaad120a8e211cfce6d274822fd8a42"
+    },
+    {
+      "path": "src/svrf/gate.py",
+      "git_blob": "2148a742278099c2914204db7b79d8f7321bbf7d",
+      "sha256": "1939dc846c56f041ab980a0a40b0889524496fcfb2e02be7da46c31023f00f02"
+    },
+    {
+      "path": "src/svrf/admission_attempt.py",
+      "git_blob": "ffb91fccf26b7ad23c2bc1a1681f65901577a5cc",
+      "sha256": "2bc07b83fcab0fe5905e8a24344115fd6a13de94beca0d59ab082571577ae25c"
+    },
+    {
+      "path": "src/svrf/train_events.py",
+      "git_blob": "534a98b906bf0613fa154e57b00b1f6e52a53fb0",
+      "sha256": "f3890085960c87d2f658c3e97aeee07070da56d37fd360a33fa5721be3d133a4"
+    },
+    {
+      "path": "src/svrf/admission_retry.py",
+      "git_blob": "46ed635a612f209b7eadb37302f348d344846aad",
+      "sha256": "be1fcf92fc76dc07d9c4e6c24b2995355b349d1c1799fe75f13a7929038aaa65"
+    },
+    {
+      "path": "src/svrf/history.py",
+      "git_blob": "e05e87d54ea96e3a24ec68d52482e8c4f43c630a",
+      "sha256": "cde920387f6b59e2b731324df2a10f224ff22f1e6848ddb98fba33251d78f99f"
+    },
+    {
+      "path": "src/svrf/replay.py",
+      "git_blob": "85860dc27ad6426af7673ead2199b858c8b48283",
+      "sha256": "bdf7ed82696dc24d8ad78c0bdd14415b56ecb3278210b8a025d5c91d26411efe"
+    },
+    {
+      "path": "src/svrf/redact.py",
+      "git_blob": "b4786355b7a1bd6d1488d059571ebde8c7e1ccde",
+      "sha256": "e4274d3164ce34e3835018534f879954fc4fa3d4e91e53d65c4f3f1c092f3234"
+    },
+    {
+      "path": "src/svrf/globs.py",
+      "git_blob": "680940d730a4de10a7f3a4541e3237a44b998197",
+      "sha256": "851c76af48b0f730231ef9e2afc28888eb3e8b5ea7f927eff4c44162cd5aea52"
+    },
+    {
+      "path": "src/svrf/dashboard.py",
+      "git_blob": "db3b1e539a60bb692bd94633b6023eafab1dc2b7",
+      "sha256": "6fc66dda92bcc15af2a2f89c27961702e82360b9c4e30854a322efd4158c3de1"
+    },
+    {
+      "path": "src/svrf/merge_family.py",
+      "git_blob": "88162d18b78453004d4fd8d26e1ee3d267c12e16",
+      "sha256": "0e827c36cbc3834bc5b56e6161232791ffc89dbc97d2ae04d22d86ef8730c379"
+    },
+    {
+      "path": "tests/test_config_cli.py",
+      "git_blob": "44c71a5504f74aacf0c43f3ebca0801d361e6bda",
+      "sha256": "92f1d776bcaa78f956f93e6f50cb425e05d1b7a2cbe7c966910387f8ebf75629"
+    },
+    {
+      "path": "tests/test_discovery_retry_deadline.py",
+      "git_blob": "bcf898438ae4f6509509904c28ee483e25ec50e7",
+      "sha256": "a643a526d1fbcbc329ed5146a9b8eca5028394b06f4917f94144bfa7a91d7899"
+    },
+    {
+      "path": "tests/test_github_rate_headers.py",
+      "git_blob": "c1577aa1cda918d1cc301afa9f174a76fbe87134",
+      "sha256": "350b390d939d7a0d48ac75156e3858826d99825756f3e37be9195bf8d1ded646"
+    },
+    {
+      "path": "tests/test_daemon.py",
+      "git_blob": "0e54401b03d7a66caed1a1c24e4761a3e7a50b8e",
+      "sha256": "907484c10454d11fe6427c02c590c04d0b318db9a8cf0296c2d33ee79d7ab089"
+    },
+    {
+      "path": "tests/fakes.py",
+      "git_blob": "75f1ffa812815e45bb575c29e53b89e9f19aed80",
+      "sha256": "ed344c77123f57587896e21bb269fa50f6a15058293f710625d3249723c622cf"
+    },
+    {
+      "path": "tests/test_meton_decision.py",
+      "git_blob": "09411f64f84732979f2bb2736fef55d6d2bc7bcd",
+      "sha256": "5173f6f53b4fb907cd1c7542464c6f39872731396fc226b45d38595223a02074"
+    }
+  ]
+}
