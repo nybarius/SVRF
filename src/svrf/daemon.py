@@ -54,6 +54,7 @@ from .errors import RateLimited, ReadFailed
 from .locks import owner_lock
 from . import pr_surface
 from .train import Train, post_surface, reason_line
+from .rate_decision import receive_budget
 
 _tick_serial = itertools.count()
 STATE_SCHEMA = "svrf.state/1"
@@ -91,6 +92,7 @@ class Daemon:
     def __init__(self, git, github, gate, admission, *, state_dir: Path, receipts: Path, base: str = "main",
                  clock=time.time, sleep=time.sleep, train_options: dict | None = None, dry_run: bool = False,
                  rate_floor: int = 200, lock_path: Path | None = None, hold_label: str = "train:hold",
+                 rate_decision=None,
                  is_union: Callable[[str], bool] = lambda p: False, repair: bool = True, reland: bool = True,
                  kind: Callable[[str], str] | None = None, history_verdict: Callable[[str, str], str] | None = None,
                  admission_watch: list[str] | None = None, jobs: int = 1, memory=None, demand=None,
@@ -107,6 +109,9 @@ class Daemon:
         self.base = base
         self.clock, self.sleep = clock, sleep
         self.train_options = {"max_rounds": 3, **(train_options or {})}
+        self.rate_decision = rate_decision if rate_decision is not None else self.train_options.get("rate_decision")
+        if self.rate_decision is not None:
+            self.train_options["rate_decision"] = self.rate_decision
         if memory is not None:
             self.train_options["memory"] = memory
         self.dry_run, self.rate_floor = dry_run, rate_floor
@@ -190,7 +195,7 @@ class Daemon:
                 self._pending_attempt_history.pop(attempt_id, None)
             return
         state["last_tick"] = {k: summary[k] for k in (
-            "tick", "at", "observed_at", "receipt", "receipts", "stopped", "reason", "retry_at",
+            "tick", "at", "observed_at", "receipt", "receipts", "stopped", "reason", "retry_at", "rate_decisions",
             "admitted", "held", "merged", "skipped", "retry_later", "reasons", "tree_provider", "deferred",
             "inflight", "admission_attempts", "admission_seconds", "wall_seconds",
             "admission_capacity", "admission_priority", "admission_backoff", "refill_stopped", "admission_cancelled",
@@ -376,8 +381,23 @@ class Daemon:
         live admission, `seen` the (number -> head) pairs already read this tick. None: the read ended the
         tick (a refill read that fails just yields nothing: the next tick lists again)."""
         try:
-            budget = self.gh.rate_limit()
-            low = [(k, v) for k, v in sorted(budget.items()) if int(v.get("remaining", 0)) < self.rate_floor]
+            try:
+                budget = self.gh.rate_limit()
+            except ReadFailed as failure:
+                if self.rate_decision is not None:
+                    summary.setdefault("rate_decisions", []).extend(receive_budget(
+                        self.rate_decision, None, self.rate_floor, False, read_failure=failure.reason))
+                raise
+            if self.rate_decision is None:
+                low = [(k, v) for k, v in sorted(budget.items()) if int(v.get("remaining", 0)) < self.rate_floor]
+            else:
+                retained = summary.setdefault("rate_decisions", [])
+                retained.extend(receive_budget(self.rate_decision, budget, self.rate_floor, False))
+                result = retained[-1]
+                if not result["source"]["observed"]:
+                    raise ReadFailed(result["source"]["read_failure"])
+                resource = result["source"]["resource"]
+                low = [] if result["disposition"] == 0 else [(resource, budget[resource])]
             if low:
                 if refill:
                     return []

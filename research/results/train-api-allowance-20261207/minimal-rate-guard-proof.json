@@ -1,0 +1,33 @@
+{
+  "source_commit": "e2503c95a71b3f30fdca0ebfb36f646ca4271559",
+  "command": "PYTHONPATH=src:tests python -m unittest test_train -v",
+  "baseline": {
+    "tests": 41,
+    "exit": 0,
+    "log": "baseline-test-train.log"
+  },
+  "red": {
+    "tests": 43,
+    "failures": 2,
+    "exit": 1,
+    "log": "rate-guard-red.log"
+  },
+  "green": {
+    "tests": 43,
+    "exit": 0,
+    "log": "rate-guard-green.log"
+  },
+  "sources": [
+    {
+      "path": "src/svrf/train.py",
+      "original_git_blob": "e4db43ef037efbe70a113756e8e3a542b6a7ec86",
+      "candidate_sha256": "99ac59fa31536da9256610e308773fa74c1cf8bdf1f563bd6e3da868c9ca5775"
+    },
+    {
+      "path": "tests/test_train.py",
+      "original_git_blob": "ab102ba2c2125caba804225137790d9c96fe330e",
+      "candidate_sha256": "7aec8f43c05e6e6cb091569f028acc0928a5ffcadf694e0be1fa0ccf8e08dd2d"
+    }
+  ],
+  "original_test_methods_bytecode_structure_preserved": 48
+}

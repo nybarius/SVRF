@@ -1,0 +1,16 @@
+[
+  {
+    "command": "PYTHONPATH=src:tests python -m unittest test_train test_daemon test_discovery_retry_deadline test_github_rate_headers test_rate_decision -v",
+    "log": "native-hook-green.log",
+    "tests": 126,
+    "exit": 0,
+    "log_sha256": "fd5051445c054cd1a79efa9aad072830b42540b9a1430dd06df8f91cf923c4fa"
+  },
+  {
+    "command": "PYTHONPATH=src:tests python -m unittest test_config_cli.Config.test_minimal_config_has_safe_defaults test_config_cli.Config.test_unknown_keys_are_refused test_config_cli.Config.test_reland_is_wired_from_the_admission_command_even_with_the_built_in_check_off -v",
+    "log": "native-hook-original-config.log",
+    "tests": 3,
+    "exit": 0,
+    "log_sha256": "108372c61d9d8e02c4bd0beef0276d46500184aefb903f6b3c84d97dc5f53a1f"
+  }
+]

@@ -1,0 +1,11 @@
+--- a/src/svrf/daemon.py
++++ b/src/svrf/daemon.py
+@@ -195,7 +195,7 @@
+                 self._pending_attempt_history.pop(attempt_id, None)
+             return
+         state["last_tick"] = {k: summary[k] for k in (
+-            "tick", "at", "observed_at", "receipt", "receipts", "stopped", "reason", "retry_at",
++            "tick", "at", "observed_at", "receipt", "receipts", "stopped", "reason", "retry_at", "rate_decisions",
+             "admitted", "held", "merged", "skipped", "retry_later", "reasons", "tree_provider", "deferred",
+             "inflight", "admission_attempts", "admission_seconds", "wall_seconds",
+             "admission_capacity", "admission_priority", "admission_backoff", "refill_stopped", "admission_cancelled",

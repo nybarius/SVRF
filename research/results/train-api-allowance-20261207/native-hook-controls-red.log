@@ -1,0 +1,29 @@
+test_a_later_resource_failure_retains_the_first_original_native_return (test_rate_decision.RateDecisionConsumers.test_a_later_resource_failure_retains_the_first_original_native_return) ... ok
+test_daemon_discovery_retains_the_native_refusal_and_observed_reset (test_rate_decision.RateDecisionConsumers.test_daemon_discovery_retains_the_native_refusal_and_observed_reset) ... ERROR
+test_daemon_missing_budget_and_native_failure_are_unobserved (test_rate_decision.RateDecisionConsumers.test_daemon_missing_budget_and_native_failure_are_unobserved) ... ok
+test_last_native_served_read_can_land (test_rate_decision.RateDecisionConsumers.test_last_native_served_read_can_land) ... ok
+test_missing_api_observation_is_received_by_native_without_fallback (test_rate_decision.RateDecisionConsumers.test_missing_api_observation_is_received_by_native_without_fallback) ... ok
+test_native_retry_then_exhaustion_withholds_the_original_snapshot (test_rate_decision.RateDecisionConsumers.test_native_retry_then_exhaustion_withholds_the_original_snapshot) ... ok
+test_no_read_budget_does_not_call_the_api_or_native_owner (test_rate_decision.RateDecisionConsumers.test_no_read_budget_does_not_call_the_api_or_native_owner) ... ok
+test_unread_native_return_cannot_use_the_incumbents_sufficient_budget (test_rate_decision.RateDecisionConsumers.test_unread_native_return_cannot_use_the_incumbents_sufficient_budget) ... ok
+test_changed_and_bool_for_integer_sources_are_refused (test_rate_decision.RateDecisionReceiving.test_changed_and_bool_for_integer_sources_are_refused) ... ok
+test_malformed_or_unreceived_native_returns_are_refused (test_rate_decision.RateDecisionReceiving.test_malformed_or_unreceived_native_returns_are_refused) ... ok
+test_mutating_the_callback_argument_cannot_change_the_original_source (test_rate_decision.RateDecisionReceiving.test_mutating_the_callback_argument_cannot_change_the_original_source) ... ok
+test_resource_acquisition_stops_at_the_first_unserved_native_return (test_rate_decision.RateDecisionReceiving.test_resource_acquisition_stops_at_the_first_unserved_native_return) ... ok
+test_default_configuration_requires_no_native_receiver (test_rate_decision.RateDecisionWiring.test_default_configuration_requires_no_native_receiver) ... ok
+test_factory_installs_one_receiver_in_both_existing_consumers (test_rate_decision.RateDecisionWiring.test_factory_installs_one_receiver_in_both_existing_consumers) ... ok
+test_invalid_configured_receiver_refuses_configuration (test_rate_decision.RateDecisionWiring.test_invalid_configured_receiver_refuses_configuration) ... ok
+
+======================================================================
+ERROR: test_daemon_discovery_retains_the_native_refusal_and_observed_reset (test_rate_decision.RateDecisionConsumers.test_daemon_discovery_retains_the_native_refusal_and_observed_reset)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/scratch/508e87e54bbf/svrf-work/tests/test_rate_decision.py", line 200, in test_daemon_discovery_retains_the_native_refusal_and_observed_reset
+    self.assertEqual(state["last_tick"]["rate_decisions"], result["rate_decisions"])
+                     ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+KeyError: 'rate_decisions'
+
+----------------------------------------------------------------------
+Ran 15 tests in 0.017s
+
+FAILED (errors=1)

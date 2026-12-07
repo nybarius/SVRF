@@ -39,6 +39,7 @@ class TrainConfig:
     jobs: int = 2
     max_rounds: int = 3
     rate_floor: int = 200
+    rate_decision_driver: str = ""
     comment: bool = True
     snapshot_limit: int = 1000       # the most open pull requests one snapshot lists (ten 100-row pages)
     interval_seconds: float = 300
@@ -192,6 +193,8 @@ def from_dict(value: dict, *, root: Path | None = None) -> Config:
     config = Config(**kwargs)
     config.clone = Path(config.clone).expanduser()
     config.state_dir = Path(config.state_dir).expanduser()
+    if not isinstance(config.train.rate_decision_driver, str):
+        raise ConfigError("train.rate_decision_driver must be a string")
     if config.history.order not in ("off", "tests-first"):
         raise ConfigError("history.order must be \"off\" or \"tests-first\"")
     size = config.train.family_size

@@ -1,0 +1,74 @@
+test_a_failure_naming_two_members_is_halved (test_train.AttributedSplit.test_a_failure_naming_two_members_is_halved) ... ok
+test_a_named_failure_splits_out_its_one_member (test_train.AttributedSplit.test_a_named_failure_splits_out_its_one_member) ... ok
+test_without_changed_paths_the_train_halves_as_before (test_train.AttributedSplit.test_without_changed_paths_the_train_halves_as_before) ... ok
+test_a_configured_dashboard_url_becomes_every_status_target_url (test_train.PrSurface.test_a_configured_dashboard_url_becomes_every_status_target_url) ... ok
+test_a_conflicting_paths_html_never_reaches_the_comment_unescaped (test_train.PrSurface.test_a_conflicting_paths_html_never_reaches_the_comment_unescaped)
+A conflicting file's path comes from the pull requests themselves (an attacker ... ok
+test_a_held_pull_request_shows_its_reason_and_next_step_on_both_surfaces (test_train.PrSurface.test_a_held_pull_request_shows_its_reason_and_next_step_on_both_surfaces) ... ok
+test_a_living_comment_is_created_once_and_edited_in_place_not_duplicated (test_train.PrSurface.test_a_living_comment_is_created_once_and_edited_in_place_not_duplicated) ... ok
+test_a_pairwise_conflict_left_out_is_shown_held_without_becoming_a_real_hold (test_train.PrSurface.test_a_pairwise_conflict_left_out_is_shown_held_without_becoming_a_real_hold) ... ok
+test_an_unchanged_rendered_comment_is_not_rewritten (test_train.PrSurface.test_an_unchanged_rendered_comment_is_not_rewritten) ... ok
+test_both_surfaces_off_calls_neither (test_train.PrSurface.test_both_surfaces_off_calls_neither) ... ok
+test_no_dashboard_url_leaves_target_url_unset (test_train.PrSurface.test_no_dashboard_url_leaves_target_url_unset) ... ok
+test_pr_comments_false_posts_no_comment_but_still_a_status (test_train.PrSurface.test_pr_comments_false_posts_no_comment_but_still_a_status) ... ok
+test_status_checks_false_posts_a_comment_but_no_status (test_train.PrSurface.test_status_checks_false_posts_a_comment_but_no_status) ... ok
+test_status_checks_progress_from_queued_through_gating_to_landed (test_train.PrSurface.test_status_checks_progress_from_queued_through_gating_to_landed) ... ok
+test_surface_call_counts_land_in_the_receipt (test_train.PrSurface.test_surface_call_counts_land_in_the_receipt) ... ok
+test_a_rate_limit_is_a_read_failure_never_a_conflict (test_train.PureReads.test_a_rate_limit_is_a_read_failure_never_a_conflict) ... ok
+test_an_unreadable_pair_separates (test_train.PureReads.test_an_unreadable_pair_separates) ... ok
+test_chunks_keep_order (test_train.PureReads.test_chunks_keep_order) ... ok
+test_families_are_maximal_and_largest_first (test_train.PureReads.test_families_are_maximal_and_largest_first) ... ok
+test_memory_guard_admits_while_the_budget_holds (test_train.PureReads.test_memory_guard_admits_while_the_budget_holds) ... ok
+test_union_only_conflicts_do_not_separate_and_the_largest_family_is_chosen (test_train.PureReads.test_union_only_conflicts_do_not_separate_and_the_largest_family_is_chosen) ... ok
+test_a_conflict_outside_the_union_paths_is_a_conflict (test_train.RealGitIdentity.test_a_conflict_outside_the_union_paths_is_a_conflict) ... ok
+test_landing_by_merge_commits_lands_exactly_the_gated_fold (test_train.RealGitIdentity.test_landing_by_merge_commits_lands_exactly_the_gated_fold) ... ok
+test_merge_preview_reads_the_driver_from_its_base_argument_not_the_checkout (test_train.RealGitIdentity.test_merge_preview_reads_the_driver_from_its_base_argument_not_the_checkout) ... ok
+test_the_pair_read_names_conflicting_heads (test_train.RealGitIdentity.test_the_pair_read_names_conflicting_heads) ... ok
+test_union_step_reads_the_driver_from_acc_not_the_checkout (test_train.RealGitIdentity.test_union_step_reads_the_driver_from_acc_not_the_checkout) ... ok
+test_a_conflict_with_the_base_is_held_and_a_pairwise_conflict_is_out (test_train.TrainRuns.test_a_conflict_with_the_base_is_held_and_a_pairwise_conflict_is_out) ... ok
+test_a_draft_is_marked_ready_before_its_merge (test_train.TrainRuns.test_a_draft_is_marked_ready_before_its_merge) ... ok
+test_a_failed_merge_read_is_retried_later_not_held (test_train.TrainRuns.test_a_failed_merge_read_is_retried_later_not_held) ... ok
+test_a_gate_that_could_not_run_is_retried_not_held (test_train.TrainRuns.test_a_gate_that_could_not_run_is_retried_not_held) ... ok
+test_a_landed_tree_that_is_not_the_gated_tree_alerts_and_stops (test_train.TrainRuns.test_a_landed_tree_that_is_not_the_gated_tree_alerts_and_stops) ... ok
+test_a_low_rate_budget_pauses_before_the_round (test_train.TrainRuns.test_a_low_rate_budget_pauses_before_the_round) ... ok
+test_a_rate_limited_snapshot_waits_for_the_reset_and_holds_nothing (test_train.TrainRuns.test_a_rate_limited_snapshot_waits_for_the_reset_and_holds_nothing) ... ok
+test_a_red_family_is_bisected_the_culprit_held_and_the_rest_landed_on_gated_trees (test_train.TrainRuns.test_a_red_family_is_bisected_the_culprit_held_and_the_rest_landed_on_gated_trees) ... ok
+test_all_green_lands_every_family_with_one_gate_each (test_train.TrainRuns.test_all_green_lands_every_family_with_one_gate_each) ... ok
+test_allowance_attained_on_the_last_read_can_land (test_train.TrainRuns.test_allowance_attained_on_the_last_read_can_land) ... ok
+test_an_outside_commit_mid_family_stops_the_landing_and_the_rest_is_regated (test_train.TrainRuns.test_an_outside_commit_mid_family_stops_the_landing_and_the_rest_is_regated) ... ok
+test_dry_run_gates_but_neither_pushes_nor_merges (test_train.TrainRuns.test_dry_run_gates_but_neither_pushes_nor_merges) ... ok
+test_exhausted_allowance_reads_never_list_gate_or_land (test_train.TrainRuns.test_exhausted_allowance_reads_never_list_gate_or_land) ... 
+  test_exhausted_allowance_reads_never_list_gate_or_land (test_train.TrainRuns.test_exhausted_allowance_reads_never_list_gate_or_land) (missing=False) ... FAIL
+  test_exhausted_allowance_reads_never_list_gate_or_land (test_train.TrainRuns.test_exhausted_allowance_reads_never_list_gate_or_land) (missing=True) ... FAIL
+test_independent_families_gate_in_parallel_within_jobs (test_train.TrainRuns.test_independent_families_gate_in_parallel_within_jobs) ... ok
+test_successive_trains_in_the_same_process_and_second_never_share_a_receipt_path (test_train.TrainRuns.test_successive_trains_in_the_same_process_and_second_never_share_a_receipt_path)
+A freed Train's memory address can be reused by CPython for the very next one, so ... ok
+test_the_memory_guard_serializes_gates_when_only_one_fits (test_train.TrainRuns.test_the_memory_guard_serializes_gates_when_only_one_fits) ... ok
+test_the_receipt_is_written_under_the_receipts_directory (test_train.TrainRuns.test_the_receipt_is_written_under_the_receipts_directory) ... ok
+
+======================================================================
+FAIL: test_exhausted_allowance_reads_never_list_gate_or_land (test_train.TrainRuns.test_exhausted_allowance_reads_never_list_gate_or_land) (missing=False)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/scratch/508e87e54bbf/svrf-work/tests/test_train.py", line 182, in test_exhausted_allowance_reads_never_list_gate_or_land
+    listing.assert_not_called()
+  File "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/unittest/mock.py", line 910, in assert_not_called
+    raise AssertionError(msg)
+AssertionError: Expected 'snapshot' to not have been called. Called 1 times.
+Calls: [call()].
+
+======================================================================
+FAIL: test_exhausted_allowance_reads_never_list_gate_or_land (test_train.TrainRuns.test_exhausted_allowance_reads_never_list_gate_or_land) (missing=True)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/scratch/508e87e54bbf/svrf-work/tests/test_train.py", line 182, in test_exhausted_allowance_reads_never_list_gate_or_land
+    listing.assert_not_called()
+  File "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/lib/python3.12/unittest/mock.py", line 910, in assert_not_called
+    raise AssertionError(msg)
+AssertionError: Expected 'snapshot' to not have been called. Called 1 times.
+Calls: [call()].
+
+----------------------------------------------------------------------
+Ran 43 tests in 2.001s
+
+FAILED (failures=2)
