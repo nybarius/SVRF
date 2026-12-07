@@ -609,7 +609,8 @@ class Daemon:
             source = source_identity(self.admission, n, row.get("headRefOid"), base,
                                      self.round_inputs.get(n))
             attempt = AdmissionAttempt(self.state_dir, n, row.get("headRefOid"), base,
-                                       clock=self.clock, persist=not self.dry_run, source=source)
+                                       clock=self.clock, persist=not self.dry_run, source=source,
+                                       publish=getattr(self.git, "publish_attempt", None))
             self._pending_attempt_history[attempt._data["attempt_id"]] = attempt
             self.inflight[n] = {"future": self._pool.submit(attempt.run, self._timed_read, row, base, cancelled),
                                 "row": row, "base": base, "cancelled": cancelled,
