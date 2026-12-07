@@ -181,6 +181,39 @@ def read_progress(path: Path, *, expected: dict | None = None,
     return {**result, "status": "OBSERVED", "last_event": events[-1], "summary": summary}
 
 
+_OID = frozenset("0123456789abcdef")
+
+
+def _return_at_line(value: dict, record: Path) -> None:
+    """The terminal record's bytes as a return a line captures, as the lab returns its receipts: under the host's
+    line root (SVRF_LINE_ROOT) at lines/train/attempts/pr<N>/<head>/<attempt_id>.json. A plain file, written once:
+    an existing return is never overwritten. With no root, a root that is not an existing directory, or a head that
+    is not a full commit, nothing is written; a failed write leaves the attempt and its record as they are."""
+    root, head, pr, attempt = (os.environ.get("SVRF_LINE_ROOT"), value.get("head"), value.get("pr"),
+                               value.get("attempt_id"))
+    if (not root or not Path(root).is_dir() or not isinstance(head, str) or len(head) != 40
+            or not set(head) <= _OID or not isinstance(pr, int) or pr <= 0
+            or not isinstance(attempt, str) or not attempt or not set(attempt) <= _OID):
+        return
+    path = Path(root) / "lines" / "train" / "attempts" / f"pr{pr}" / head / f"{attempt}.json"
+    temporary = None
+    try:
+        data = record.read_bytes()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, prefix="." + path.stem + "-",
+                                         delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, path)  # refuses an existing return
+    except OSError:
+        pass
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 class AdmissionAttempt:
     def __init__(self, state_dir: Path, pr: int, head: str, base: str, *, clock=time.time, persist=True, source=None,
                  publish=None):
@@ -239,6 +272,7 @@ class AdmissionAttempt:
                 finally:
                     os.close(directory)
                 self._terminal_saved = True
+                _return_at_line(value, self.path)
             self._record_digest = digest
         finally:
             if temporary is not None:
@@ -301,6 +335,8 @@ class AdmissionAttempt:
                             read_failure=None if failure is None else {
                                 "type": type(failure).__name__,
                                 "reason": str(getattr(failure, "reason", failure)),
+                                **({"read_basis": failure.read_basis}
+                                   if isinstance(failure, ReadFailed) and failure.read_basis is not None else {}),
                             }, admission_seconds=seconds)
                 self._publish()
             return value, failure, seconds

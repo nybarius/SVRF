@@ -353,13 +353,139 @@ class AdmissionConcurrency(Repo):
         for t in threads:
             t.join()
         elapsed = time.monotonic() - started
-        self.assertFalse(errors, errors)
+        self.assertFalse(errors, [
+            (error, getattr(error, "stdout", None), getattr(error, "stderr", None))
+            for error in errors
+        ])
         self.assertLess(elapsed, 0.35)
         self.assertEqual(results["a"]["verdict"], "MERGEABLE")
         self.assertEqual(results["b"]["verdict"], "MERGEABLE")
         # the shared clone's own working tree was never checked out by either read
         self.assertEqual(git(self.work, "rev-parse", "HEAD"), self.base)
         self.assertEqual(len([p for p in pool.iterdir() if p.is_dir()]), 2)
+
+
+class WorktreeCreation(Repo):
+    """Creating one owner's slot must preserve another worktree's later reads."""
+
+    def setUp(self):
+        super().setUp()
+        self.write("src/app.py", "value = 2\n")
+        self.head = self.commit("feat: next value")
+
+    def create_slot(self, owner, pool):
+        if owner == "admission":
+            command = ('git checkout -q --detach -f "$SVRF_HEAD" && '
+                       'test "$(git rev-parse HEAD)" = "$SVRF_HEAD"')
+            result = Admission(self.rg(), command=command, pool=pool)(self.head, self.base)
+            self.assertEqual(result["verdict"], "MERGEABLE", result)
+        else:
+            from svrf.gate import CommandGate
+            gate = CommandGate(self.work, pool, 1,
+                               ['test "$(git rev-parse HEAD)" = "$SVRF_COMMIT"'],
+                               logs=pool.parent / "logs")
+            result = gate.run(self.base, self.head)
+            self.assertTrue(result["green"], result)
+        self.assertEqual(git(pool / "slot-0", "rev-parse", "HEAD"), self.head)
+        self.assertEqual(git(self.work, "rev-parse", "HEAD"), self.head)
+
+    def test_creating_own_slot_preserves_another_worktrees_later_read(self):
+        for owner in ("admission", "gate"):
+            with self.subTest(owner=owner):
+                root = self.tmp / owner
+                sibling, away = root / "other", root / "other-away"
+                git(self.work, "worktree", "add", "-q", "--detach", str(sibling), self.base)
+                original_head = git(sibling, "rev-parse", "HEAD")
+                original_value = (sibling / "src/app.py").read_bytes()
+                sibling.rename(away)
+                try:
+                    self.create_slot(owner, root / "pool")
+                finally:
+                    away.rename(sibling)
+                received = subprocess.run(["git", "-C", str(sibling), "rev-parse", "HEAD"],
+                                          capture_output=True, text=True)
+                self.assertEqual(received.returncode, 0, (received.stdout, received.stderr))
+                self.assertEqual(received.stdout.strip(), original_head)
+                self.assertEqual((sibling / "src/app.py").read_bytes(), original_value)
+                self.assertEqual(git(sibling, "show", "HEAD:src/app.py"),
+                                 original_value.decode().strip())
+
+    def test_missing_unlocked_slot_is_recovered_by_its_original_add(self):
+        for owner in ("admission", "gate"):
+            with self.subTest(owner=owner):
+                root = self.tmp / owner
+                pool = root / "pool"
+                slot = pool / "slot-0"
+                git(self.work, "worktree", "add", "-q", "--detach", str(slot), self.base)
+                self.assertEqual(git(slot, "rev-parse", "HEAD"), self.base)
+                slot.rename(root / "old-slot")
+                self.create_slot(owner, pool)
+                paths = [line for line in git(self.work, "worktree", "list", "--porcelain").splitlines()
+                         if line == f"worktree {slot}"]
+                self.assertEqual(paths, [f"worktree {slot}"])
+
+    def test_missing_locked_slot_keeps_its_original_refusal_and_registration(self):
+        for owner in ("admission", "gate"):
+            with self.subTest(owner=owner):
+                root = self.tmp / owner
+                pool = root / "pool"
+                slot, away = pool / "slot-0", root / "locked-away"
+                git(self.work, "worktree", "add", "-q", "--detach", str(slot), self.base)
+                git(self.work, "worktree", "lock", "--reason", "retained owner", str(slot))
+                registration = Path(git(slot, "rev-parse", "--absolute-git-dir"))
+                original_lock = (registration / "locked").read_bytes()
+                slot.rename(away)
+                try:
+                    with self.assertRaises(subprocess.CalledProcessError) as refused:
+                        self.create_slot(owner, pool)
+                    self.assertNotEqual(refused.exception.returncode, 0)
+                    self.assertTrue(refused.exception.stderr)
+                    self.assertFalse(slot.exists())
+                    self.assertEqual((registration / "locked").read_bytes(), original_lock)
+                finally:
+                    away.rename(slot)
+                self.assertEqual(git(slot, "rev-parse", "HEAD"), self.base)
+                self.assertEqual(git(slot, "show", "HEAD:src/app.py"),
+                                 (slot / "src/app.py").read_text().strip())
+
+    def test_bare_and_linked_views_hold_the_same_registration_for_path_whitespace(self):
+        from unittest.mock import patch
+        from svrf import locks
+
+        original_flocked = locks.flocked
+        identities = []
+
+        @contextlib.contextmanager
+        def observed(path, *args, **kwargs):
+            before = locks._OWN_FDS.copy()
+            with original_flocked(path, *args, **kwargs) as held:
+                self.assertTrue(held)
+                descriptor, = locks._OWN_FDS - before
+                physical = os.fstat(descriptor)
+                identities.append((physical.st_dev, physical.st_ino))
+                yield held
+
+        original_value = (self.work / "src/app.py").read_bytes()
+        for label, suffix in (("space", " "), ("carriage-return", "\r"), ("newline", "\n")):
+            with self.subTest(path_suffix=label):
+                bare = self.tmp / (label + ".git" + suffix)
+                linked = self.tmp / (label + "-linked")
+                git(self.tmp, "clone", "-q", "--bare", str(self.work), str(bare))
+                git(bare, "worktree", "add", "-q", "--detach", str(linked), self.head)
+                with patch.object(locks, "flocked", observed):
+                    with locks.worktree_lock(bare):
+                        bare_identity = identities[-1]
+                        self.assertEqual(git(bare, "rev-parse", "HEAD"), self.head)
+                        retained = subprocess.run(
+                            ["git", "-C", str(bare), "show", "HEAD:src/app.py"],
+                            check=True, capture_output=True)
+                        self.assertEqual(retained.stdout, original_value)
+                    with locks.worktree_lock(linked):
+                        linked_identity = identities[-1]
+                        self.assertEqual(git(linked, "rev-parse", "HEAD"), self.head)
+                        self.assertEqual((linked / "src/app.py").read_bytes(), original_value)
+                self.assertEqual(bare_identity, linked_identity,
+                                 "the two original Git views held different registration files")
 
 
 class GlobSemantics(unittest.TestCase):

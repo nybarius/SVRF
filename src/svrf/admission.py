@@ -29,7 +29,7 @@ from typing import Callable
 from . import history, rules
 from .admission_attempt import command_environment, command_started, command_finished
 from .errors import ReadFailed
-from .locks import SlotPool
+from .locks import SlotPool, worktree_lock
 from .redact import redact
 
 UNAVAILABLE_EXITS = (126, 127)
@@ -114,6 +114,14 @@ def _stop_command(proc: subprocess.Popen) -> None:
             return
 
 
+class _AdmissionResult(dict):
+    """Keep one native observation in custody without changing the public verdict."""
+
+    def __init__(self, value: dict, read_basis: dict):
+        super().__init__(value)
+        self.read_basis = read_basis
+
+
 class Admission:
     """`pool`/`slots`: when given, the admission command runs in its own worktree slot
     (the same shape as the gate's `CommandGate`) instead of the clone's single shared
@@ -130,12 +138,40 @@ class Admission:
         self.pool = SlotPool(Path(pool), slots) if pool is not None else None
 
     def __call__(self, head: str, base: str, pr: int | None = None, *, cancelled=None) -> dict:
+        merge_read = {}
+        value = self._prepare(head, base, cancelled=cancelled, merge_read=merge_read)
+        if value["verdict"] == "LANDED" or "checks_not_run" in value:
+            return value
+        consumed = None
+        if self.command:
+            prepared = {**value, "residuals": list(value["residuals"])}
+            try:
+                lines, consumed = self._command(head, base, pr, cancelled=cancelled)
+            except ReadFailed as failure:
+                if failure.read_basis is not None:
+                    failure.read_basis = {**failure.read_basis, "prepared": value, "merge": merge_read}
+                raise
+            value["residuals"] += lines
+            value["verdict"] = "HELD" if value["residuals"] else "MERGEABLE"
+        if consumed is not None:
+            value["consumed"] = consumed
+            if value["verdict"] == "HELD":
+                return _AdmissionResult(value, {
+                    "head": head, "base": base, "consumed": consumed,
+                    "prepared": prepared, "merge": merge_read,
+                })
+        return value
+
+    def _prepare(self, head: str, base: str, *, cancelled=None, merge_read: dict | None = None) -> dict:
+        """The original native checks, with optional separate custody of their merge read."""
         if cancelled is not None and cancelled.is_set():
             raise ReadFailed("ADMISSION_CANCELLED")
         if self.git.is_ancestor(head, base):
             return {"verdict": "LANDED", "residuals": [], "changed": []}
         residuals: list[str] = []
         merge = self.git.merge_preview(base, head)
+        if merge_read is not None:
+            merge_read.update(merge)
         if merge["status"] == "FAILED":
             raise ReadFailed(merge.get("reason") or "MERGE_PREVIEW_FAILED")
         residuals += [f"merge:CONFLICT:{p}" for p in merge["conflicts"]]
@@ -153,14 +189,7 @@ class Admission:
                 raise ReadFailed("ADMISSION_CANCELLED")
             return {"verdict": "HELD", "residuals": residuals, "changed": changed,
                     "native_conflict_base": base, "checks_not_run": ["admission_command"]}
-        consumed = None
-        if self.command:
-            lines, consumed = self._command(head, base, pr, cancelled=cancelled)
-            residuals += lines
-        value = {"verdict": "HELD" if residuals else "MERGEABLE", "residuals": residuals, "changed": changed}
-        if consumed is not None:
-            value["consumed"] = consumed
-        return value
+        return {"verdict": "HELD" if residuals else "MERGEABLE", "residuals": residuals, "changed": changed}
 
     def _command(self, head: str, base: str, pr: int | None = None, *, cancelled=None) -> tuple[list[str], list[dict] | None]:
         if self.pool is None:
@@ -177,9 +206,9 @@ class Admission:
         the shared clone already has is checked out-able here too."""
         if not (slot / ".git").exists():
             slot.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run(["git", "-C", str(self.git.root), "worktree", "prune"], capture_output=True)
-            subprocess.run(["git", "-C", str(self.git.root), "worktree", "add", "-q", "--detach", "-f",
-                            str(slot), "HEAD"], check=True, capture_output=True)
+            with worktree_lock(self.git.root):
+                subprocess.run(["git", "-C", str(self.git.root), "worktree", "add", "-q", "--detach", "-f",
+                                str(slot), "HEAD"], check=True, capture_output=True)
         return slot
 
     def _run_command(self, head: str, base: str, root: Path, pr: int | None = None, *, cancelled=None) -> tuple[list[str], list[dict] | None]:
@@ -224,12 +253,18 @@ class Admission:
             command_finished(proc.returncode)
         done = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
         if done.returncode in UNAVAILABLE_EXITS:
+            reason = f"ADMISSION_COMMAND_UNAVAILABLE:{done.returncode}"
             if done.returncode == 126:
                 named = [line[:200] for line in (ln.strip() for ln in redact(done.stdout + done.stderr, env).splitlines())
                          if UNAVAILABLE_CLASS.match(line[:200])]
                 if named:
-                    raise ReadFailed(named[-1])
-            raise ReadFailed(f"ADMISSION_COMMAND_UNAVAILABLE:{done.returncode}")
+                    reason = named[-1]
+            try:
+                consumed = _read_basis(reads, head, base)
+            except ReadFailed:
+                consumed = None  # Invalid optional evidence cannot narrow this original failure.
+            basis = None if consumed is None else {"head": head, "base": base, "consumed": consumed}
+            raise ReadFailed(reason, read_basis=basis)
         consumed = _read_basis(reads, head, base)
         if done.returncode == 0:
             return [], consumed

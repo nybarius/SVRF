@@ -141,7 +141,7 @@ def choose_families(numbers: list[int], conflicts: list[dict], unreadable: list[
 
 def retry_due(held: dict, now: dict) -> bool:
     """A held pull request is read again exactly when what its verdict depended on
-    changed: its head sha, or the base branch's content over the paths the hold watched.
+    changed: its head sha, or the source observations the hold watched.
     Otherwise the verdict stands and no gate is spent on it again."""
     return (held.get("head"), held.get("watch_digest")) != (now.get("head"), now.get("watch_digest"))
 
@@ -247,7 +247,8 @@ def admission_decision(value: dict, is_union: Callable[[str], bool] = lambda p: 
 
 INFRA_PATTERN = re.compile(
     r"cannot lock ref|unable to update local ref|Could not resolve host|Connection (?:timed out|reset)|"
-    r"No space left on device|Resource temporarily unavailable|Killed\b|failed to fetch", re.IGNORECASE)
+    r"No space left on device|Resource temporarily unavailable|Killed\b|failed to fetch|"
+    r"^INTAKE_OUTPUT_UNOBSERVED:ADMISSION_PROCESS_[A-Z_]+$", re.IGNORECASE)
 
 
 def gate_infra_failure(text: str, extra: list[str] | None = None) -> str | None:
