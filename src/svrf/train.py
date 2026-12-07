@@ -53,6 +53,7 @@ from typing import Callable
 from . import pr_surface
 from .admission_attempt import process_identity
 from .errors import RateLimited, ReadFailed, StopRequested, check_stop
+from .git import Step
 from .rules import choose_families, chunk
 from .tree_provider import reason_class
 
@@ -419,20 +420,52 @@ class Train:
 
     # ---- the merge step
 
-    def merge_step(self, acc: str, head: str, message: str):
-        """The union step, as always. With a tree provider, a step that git merged into a
-        new commit is also offered to the provider; its tree is used only when it is
-        git's own tree. Returns the step and, with a provider, what to record about it."""
-        step = self.git.union_step(acc, head, message)
-        if self.tree_provider is None or step.status != "CLEAN" or step.commit in (acc, head):
-            return step, {}
+    @staticmethod
+    def _native_tree_required(head: str) -> bool:
+        """The head directory enrolls it; only the provider receives an occurrence's address."""
+        project = os.environ.get("METON_MERGE_PROJECT")
+        if not project:
+            return False
+        if not head or head in (".", "..") or Path(head).name != head:
+            raise ReadFailed("NATIVE_MERGE_FAMILY_UNOBSERVED:HEAD")
+        enrollment = Path(project) / "lines" / "merge-tree" / head
         try:
-            proposed, reason = self.tree_provider.propose(head, acc)
-        except Exception as error:  # a provider failure is never a landing failure
+            # A malformed or dangling enrollment must not restore the optional fallback.
+            enrollment.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            raise ReadFailed("NATIVE_MERGE_FAMILY_UNOBSERVED:" + type(error).__name__) from error
+        return True
+
+    def merge_step(self, acc: str, head: str, message: str, *, native_required: bool = False):
+        """Receive the provider beside Git's original step.
+
+        A native-family address requires that return, including for fast forwards.
+        Other heads retain the optional provider and its existing Git fallback.
+        """
+        try:
+            required = native_required or self._native_tree_required(head)
+        except ReadFailed as failure:
+            return Step("FAILED", reason=failure.reason), {}
+        required_record = {"native_tree_required": True} if required else {}
+        if required and self.tree_provider is None:
+            return Step("FAILED", reason="NATIVE_MERGE_TREE_UNOBSERVED:PROVIDER_NOT_CONFIGURED"), required_record
+        step = self.git.union_step(acc, head, message)
+        if step.status != "CLEAN" or (not required and
+                (self.tree_provider is None or step.commit in (acc, head))):
+            return step, required_record
+        try:
+            proposed, reason = self.tree_provider.propose(head, acc, **({"required": True} if required else {}))
+        except Exception as error:
             proposed, reason = None, f"PROVIDER_FAILED:{type(error).__name__}"
         if reason is None and proposed != step.tree:
             reason = "PROVIDER_MISMATCH"
-        record = {"tree_source": "git" if reason else "provider"}
+        if required and reason is not None and not reason:
+            reason = "PROVIDER_READ_UNOBSERVED"
+        record = {"tree_source": "unobserved" if required and reason else "git" if reason else "provider"}
+        if required:
+            record["native_tree_required"] = True
         if reason:
             record["tree_provider"] = reason
             if proposed is not None:
@@ -440,10 +473,12 @@ class Train:
         with self.lock:
             counts = self.receipt["tree_provider"]
             counts["consulted"] += 1
-            counts[record["tree_source"]] += 1
+            counts[record["tree_source"]] = counts.get(record["tree_source"], 0) + 1
             if reason:
                 key = reason_class(reason)
                 counts["reasons"][key] = counts["reasons"].get(key, 0) + 1
+        if required and reason:
+            return Step("FAILED", reason="NATIVE_MERGE_TREE_UNOBSERVED:" + reason), record
         return step, record
 
     # ---- planning and gating
@@ -454,7 +489,15 @@ class Train:
         acc, steps = base, []
         for n in numbers:
             row = self.rows[n]
-            step, record = self.merge_step(acc, row["head_sha"], f"train preview #{n}")
+            head = row["head_sha"]
+            step, record = self.merge_step(acc, head, f"train preview #{n}",
+                                           native_required=bool(head and row.get("native_tree_head") == head))
+            if record.get("native_tree_required") is True:
+                # Retries and bisection replan PR numbers. Retain this original
+                # head's requirement in their existing row and receipt as well.
+                row["native_tree_head"] = head
+                with self.lock:
+                    self.receipt["prs"].setdefault(str(n), dict(row))["native_tree_head"] = head
             if step.status == "CONFLICT":
                 self.hold(n, "CONFLICT", paths=step.conflicts)
             elif step.status != "CLEAN":
@@ -639,7 +682,8 @@ class Train:
                                observed=pull.get("head_sha"))
                     self._stop_family(family, index, "REQUEUED")
                     return False, rest
-                prepared, record = self.merge_step(current, row["head_sha"], f"Merge base into {row['head_ref']}")
+                prepared, record = self.merge_step(current, row["head_sha"], f"Merge base into {row['head_ref']}",
+                                                   native_required=planned.get("native_tree_required", False))
                 if prepared.status != "CLEAN" or prepared.tree != planned["tree"]:
                     self.alert("PREPARE_DIVERGED", family=family["id"], number=n, status=prepared.status,
                                planned=planned["tree"], prepared=prepared.tree)
@@ -854,6 +898,30 @@ class Train:
 
     # ---- rounds
 
+    def _receive_native_requirements(self, numbers: list[int]) -> None:
+        """Retain exact-head enrollment through a new owner using its existing receipts."""
+        if not os.environ.get("METON_MERGE_PROJECT") or not numbers:
+            return
+        try:
+            for path in self.receipts_dir.glob("train-*.json"):
+                if path == self.path:
+                    continue
+                receipt = json.loads(path.read_text(encoding="utf-8"))
+                if (not isinstance(receipt, dict) or receipt.get("schema_version") != SCHEMA
+                        or not isinstance(receipt.get("prs"), dict)):
+                    raise ValueError("RECEIPT_SHAPE")
+                for n in numbers:
+                    prior = receipt["prs"].get(str(n))
+                    if prior is None:
+                        continue
+                    if not isinstance(prior, dict):
+                        raise ValueError("PR_SHAPE")
+                    head = self.rows[n]["head_sha"]
+                    if head and prior.get("head_sha") == head and prior.get("native_tree_head") == head:
+                        self.rows[n]["native_tree_head"] = head
+        except (OSError, UnicodeError, ValueError) as error:
+            raise ReadFailed("NATIVE_MERGE_HISTORY_UNOBSERVED:" + type(error).__name__) from error
+
     def snapshot(self, numbers: list[int], rows: list[dict] | None = None) -> list[int]:
         """One pull-request list read (or the caller's own read of it this round)."""
         if rows is None:
@@ -866,10 +934,15 @@ class Train:
             if r is None:
                 self.retry_later(n, "NOT_OPEN_IN_SNAPSHOT")
                 continue
-            self.rows[n] = {"number": n, "head_sha": r.get("headRefOid") or r.get("head_sha"),
+            head = r.get("headRefOid") or r.get("head_sha")
+            previous = self.rows.get(n, {})
+            self.rows[n] = {"number": n, "head_sha": head,
                             "head_ref": r.get("headRefName") or r.get("head_ref"),
                             "draft": bool(r.get("isDraft")), "title": r.get("title", "")}
+            if os.environ.get("METON_MERGE_PROJECT") and head and previous.get("native_tree_head") == head:
+                self.rows[n]["native_tree_head"] = head
             present.append(n)
+        self._receive_native_requirements(present)
         with self.lock:
             self.receipt["prs"].update({str(n): dict(self.rows[n]) for n in present})
         self.git.fetch(present)
