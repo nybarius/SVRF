@@ -12,6 +12,7 @@ the provider is optional or required for this head.
     SVRF_MERGE_THEIRS   the base, or the fold so far (git's "theirs")
     SVRF_MERGE_BASES    their merge bases (`git merge-base --all`), space separated
     SVRF_CLONE          the clone the command runs in (also its working directory)
+    SVRF_MERGE_PREPARED_COMMIT  the original Git step's prepared commit, when supplied
     SVRF_NATIVE_TREE_REQUIRED  1 when an enrolled head requires its native return;
                                the command must not substitute its legacy path
 """
@@ -48,7 +49,8 @@ class TreeCommand:
             return None
         return done.stdout.split()
 
-    def propose(self, ours: str, theirs: str, *, required: bool = False) -> tuple[str | None, str | None]:
+    def propose(self, ours: str, theirs: str, *, required: bool = False,
+                prepared_commit: str | None = None) -> tuple[str | None, str | None]:
         """(tree, None) when the command printed a tree id, else (None, reason).
 
         A required call carries that fact to the receiver even if its address moves.
@@ -64,6 +66,10 @@ class TreeCommand:
             env["SVRF_NATIVE_TREE_REQUIRED"] = "1"
         else:
             env.pop("SVRF_NATIVE_TREE_REQUIRED", None)
+        if prepared_commit is not None:
+            env["SVRF_MERGE_PREPARED_COMMIT"] = prepared_commit
+        else:
+            env.pop("SVRF_MERGE_PREPARED_COMMIT", None)
         try:
             # The original family owner retains detached readers through return
             # and timeout cleanup, even after the command leader has exited.

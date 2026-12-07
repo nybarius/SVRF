@@ -456,7 +456,8 @@ class Train:
                 (self.tree_provider is None or step.commit in (acc, head))):
             return step, required_record
         try:
-            proposed, reason = self.tree_provider.propose(head, acc, **({"required": True} if required else {}))
+            proposed, reason = self.tree_provider.propose(head, acc, **(
+                {"required": True, "prepared_commit": step.commit} if required else {}))
         except Exception as error:
             proposed, reason = None, f"PROVIDER_FAILED:{type(error).__name__}"
         if reason is None and proposed != step.tree:
