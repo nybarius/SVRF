@@ -284,7 +284,13 @@ def main(argv: list[str] | None = None, *, github=None) -> int:
     if args.command == "dashboard":
         source = args.document_source
         if source is None and args.config:
-            source = load(args.config).document_source
+            config_path = Path(args.config)
+            try:
+                config_path.lstat()
+            except FileNotFoundError:
+                pass  # The original standalone dashboard needs no configuration.
+            else:
+                source = load(config_path).document_source
         index = dashboard.build(Path(args.receipts), Path(args.out), title=args.title,
                                 documents=Documents(source))
         _print({"dashboard": str(index)})

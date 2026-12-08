@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,33 @@ class SourceInterface(unittest.TestCase):
                          (json.dumps(value, indent=1, sort_keys=True) + "\n").encode())
         self.assertEqual(documents.bytes(value, indent=None),
                          (json.dumps(value, sort_keys=True) + "\n").encode())
+
+
+    def test_dashboard_present_malformed_configuration_is_not_absence(self):
+        from svrf import cli
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            config = root / "svrf.toml"
+            config.write_text("[broken")
+            receipts = root / "receipts"
+            receipts.mkdir()
+            with self.assertRaises(ValueError):
+                cli.main(["--config", str(config), "dashboard", "--receipts", str(receipts),
+                          "--out", str(root / "site")])
+            self.assertFalse((root / "site" / "index.html").exists())
+
+    def test_dashboard_broken_configuration_link_is_not_absence(self):
+        from svrf import cli
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            config = root / "svrf.toml"
+            config.symlink_to(root / "missing.toml")
+            receipts = root / "receipts"
+            receipts.mkdir()
+            with self.assertRaises(FileNotFoundError):
+                cli.main(["--config", str(config), "dashboard", "--receipts", str(receipts),
+                          "--out", str(root / "site")])
+            self.assertFalse((root / "site" / "index.html").exists())
 
 
 @unittest.skipUnless(os.environ.get("SVRF_TEST_DOCUMENT_SOURCE"), "requires the original supplied document source")
@@ -119,6 +147,24 @@ class OriginalDocuments(unittest.TestCase):
         train.receipt["finished"] = "20261208T000200Z"
         train._save()
         self.assertEqual(received[0][1].read_bytes(), original)
+
+    def test_dashboard_cli_reads_the_original_receipt_with_its_present_configuration(self):
+        from svrf import cli
+        train = Train(None, SimpleNamespace(calls={}), None, receipts=self.root / "receipts",
+                      documents=self.documents, clock=lambda: 100.0)
+        train._save()
+        saved = train.path.read_bytes()
+        config = self.root / "svrf.toml"
+        config.write_text('repo = "example/project"\n' +
+                          "document_source = " + json.dumps(str(self.source)) +
+                          '\n[gate]\ncommands = ["true"]\n')
+        with patch("sys.stdout", io.StringIO()):
+            code = cli.main(["--config", str(config), "dashboard", "--receipts", str(train.path.parent),
+                             "--out", str(self.root / "site")])
+        self.assertEqual(code, 0)
+        self.assertTrue((self.root / "site" / "index.html").is_file())
+        self.assertEqual(train.path.read_bytes(), saved)
+        self.assertIn('"rounds":1', (self.root / "site" / "index.html").read_text().replace(" ", ""))
 
     def test_attempt_terminal_return_copies_the_exact_document(self):
         line = self.root / "line"

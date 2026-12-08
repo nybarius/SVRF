@@ -43,3 +43,18 @@ receipt retention, terminal attempt return and mixed progress chain. They do not
 substitute a sample parser for the supplied implementation.
 
 The sample exporter accepts the same `--document-source` path and reads both saved formats through `Documents`. Its existing allow list still owns which fields reach the public JSON samples; source metadata and private fields are not copied.
+
+## Standalone dashboard configuration
+
+The original standalone `dashboard` command still accepts an absent config
+file. An explicit `--document-source` supplies the reader directly. Otherwise a
+present configuration supplies its `document_source`; malformed configuration
+and a broken config symlink retain their read failures. Only an actually absent
+config path uses the original JSON reader. That reader still refuses a present
+Nymish receipt without its source, so absence never silently reinterprets it.
+
+The original dashboard test exposed the missing-config regression in
+[institutional_stack #10358 receipt7523551630](https://github.com/nexuspllc/institutional_stack/pull/10358#issuecomment-7523551630).
+Its assertion remains unchanged. The correction adds controls for the actual
+Nymish receipt through present configuration and for malformed/broken config
+refusal; the original state, train, admission and dashboard owners are retained.
