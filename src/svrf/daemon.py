@@ -48,6 +48,7 @@ from typing import Callable
 from . import rules
 from .admission import Admission
 from .admission_attempt import AdmissionAttempt
+from .documents import Documents
 from .admission_retry import failure_retry_key, retain_failure, source_identity
 from .train_events import project_receipt
 from .errors import RateLimited, ReadFailed
@@ -96,8 +97,10 @@ class Daemon:
                  admission_watch: list[str] | None = None, jobs: int = 1, memory=None, demand=None,
                  admission_jobs: int | None = None, admission_capacity_command: str | None = None,
                  admission_priority_command: str | None = None, admission_round_reads: int | None = None,
-                 tick_seconds: float | None = None, between_seconds: float | None = None):
+                 tick_seconds: float | None = None, between_seconds: float | None = None,
+                 documents: Documents | None = None):
         self.git, self.gh, self.gate, self.admission = git, github, gate, admission
+        self.documents = documents or Documents()
         # While a landing runs, the train serves this owner's reads every `between_seconds` (None: never):
         # finished admissions are received and free slots refilled instead of waiting out the gate.
         self.between_seconds = between_seconds
@@ -106,7 +109,7 @@ class Daemon:
         self.receipts = Path(receipts).expanduser()
         self.base = base
         self.clock, self.sleep = clock, sleep
-        self.train_options = {"max_rounds": 3, **(train_options or {})}
+        self.train_options = {"max_rounds": 3, **(train_options or {}), "documents": self.documents}
         if memory is not None:
             self.train_options["memory"] = memory
         self.dry_run, self.rate_floor = dry_run, rate_floor
@@ -142,23 +145,28 @@ class Daemon:
 
     @property
     def state_path(self) -> Path:
-        return self.state_dir / "state.json"
+        return self.documents.path(self.state_dir / "state.json")
 
     def load_state(self) -> dict:
+        path = self.documents.selected(self.state_dir / "state.json")
         try:
-            value = json.loads(self.state_path.read_text(encoding="utf-8"))
-            if value.get("schema_version") == STATE_SCHEMA and isinstance(value.get("held"), dict):
+            value = self.documents.read(path.read_bytes())
+            if isinstance(value, dict) and value.get("schema_version") == STATE_SCHEMA and isinstance(value.get("held"), dict):
                 for key in ("merged_elsewhere", "relanded", "bases"):
                     value.setdefault(key, {})
                 return value
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as error:
+            if self.documents.identity is not None and path.exists():
+                raise ReadFailed("STATE_DOCUMENT_UNOBSERVED:" + str(path)) from error
+        else:
+            if self.documents.identity is not None:
+                raise ReadFailed("STATE_DOCUMENT_SHAPE:" + str(path))
         return {"schema_version": STATE_SCHEMA, "held": {}, "merged_elsewhere": {}, "relanded": {}, "bases": {}}
 
     def _write(self, path: Path, value: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(value, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.write_bytes(self.documents.bytes(self.documents.bound(value)))
         tmp.replace(path)
 
     def save(self, state: dict, summary: dict) -> None:
@@ -207,7 +215,7 @@ class Daemon:
         for attempt_id in received:
             self._pending_attempt_history.pop(attempt_id, None)
         rows = [{"number": int(n), **entry} for n, entry in sorted(state["held"].items(), key=lambda kv: int(kv[0]))]
-        self._write(self.state_dir / "held.json", {"schema_version": HELD_SCHEMA, "generated": summary["at"],
+        self._write(self.documents.path(self.state_dir / "held.json"), {"schema_version": HELD_SCHEMA, "generated": summary["at"],
                                                    "held": rows})
 
     def forget(self, numbers: list[int]) -> dict:
@@ -664,7 +672,8 @@ class Daemon:
             source = source_identity(self.admission, n, row.get("headRefOid"), base,
                                      self.round_inputs.get(n))
             attempt = AdmissionAttempt(self.state_dir, n, row.get("headRefOid"), base,
-                                       clock=self.clock, persist=not self.dry_run, source=source)
+                                       clock=self.clock, persist=not self.dry_run, source=source,
+                                       documents=self.documents)
             self._pending_attempt_history[attempt._data["attempt_id"]] = attempt
             self.inflight[n] = {"future": self._pool.submit(attempt.run, self._timed_read, row, base, cancelled),
                                 "row": row, "base": base, "cancelled": cancelled,

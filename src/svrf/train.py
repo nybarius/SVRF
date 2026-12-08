@@ -52,6 +52,7 @@ from typing import Callable
 
 from . import pr_surface
 from .admission_attempt import process_identity
+from .documents import Documents
 from .errors import RateLimited, ReadFailed, StopRequested, check_stop
 from .git import Step
 from .rules import choose_families, chunk
@@ -129,8 +130,10 @@ class Train:
                  pr_comments: bool = True, status_checks: bool = True, dashboard_url: str = "",
                  hold_label: str = "train:hold", tree_provider=None, on_receipt=None, landing_decision=None,
                  stop_requested: Callable[[], bool] = lambda: False,
-                 between: Callable[[], None] | None = None, between_seconds: float = 15):
+                 between: Callable[[], None] | None = None, between_seconds: float = 15,
+                 documents: Documents | None = None):
         self.git, self.gh, self.gate = git, github, gate
+        self.documents = documents or Documents()
         # The owner's reads served while this run waits on a gate (`_serve`), every `between_seconds`.
         self.between, self.between_seconds = between, between_seconds
         self.on_receipt, self._projection_facts = on_receipt, None
@@ -160,7 +163,7 @@ class Train:
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(clock()))
         receipts = Path(receipts).expanduser()
         receipts.mkdir(parents=True, exist_ok=True)
-        self.path = receipts / f"train-{stamp}-{os.getpid()}-{next(_receipt_serial):04d}.json"
+        self.path = self.documents.path(receipts / f"train-{stamp}-{os.getpid()}-{next(_receipt_serial):04d}.json")
         self.receipt: dict = {
             "schema_version": SCHEMA, "started": stamp, "finished": None,
             "config": {"jobs": self.jobs, "family_size": self.family_size, "family_cap": self.family_cap,
@@ -183,8 +186,9 @@ class Train:
             self.receipt["surface"] = dict(self._surface_calls)
             self.receipt["stopped"] = self.stopped
             self.receipt["observed_at"] = self.clock()
-            tmp = self.path.with_suffix(".json.tmp")
-            raw = (json.dumps(self.receipt, indent=1, sort_keys=True, default=str) + "\n").encode()
+            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+            self.receipt = self.documents.bound(self.receipt)
+            raw = self.documents.bytes(self.receipt, default=str)
             tmp.write_bytes(raw)
             tmp.replace(self.path)
             if self.on_receipt is not None and self.receipt["gates"]:
@@ -206,8 +210,7 @@ class Train:
                         self.receipt["state_projection"] = {
                             "status": "UNOBSERVED", "reason": type(error).__name__}
                         try:
-                            tmp.write_text(json.dumps(self.receipt, indent=1, sort_keys=True, default=str) + "\n",
-                                           encoding="utf-8")
+                            tmp.write_bytes(self.documents.bytes(self.receipt, default=str))
                             tmp.replace(self.path)
                         except OSError:
                             pass
@@ -279,7 +282,7 @@ class Train:
         try:
             raw = self.path.read_bytes()
             path = self._retain_receipt(raw)
-            saved = json.loads(raw)
+            saved = self.documents.read(raw)
             gate = saved["gates"][family["gate"]]
             source = {"pr": number, "head": self.rows[number]["head_sha"], "base": current,
                       "prepared": prepared.commit, "tree": prepared.tree,
@@ -904,10 +907,10 @@ class Train:
         if not os.environ.get("METON_MERGE_PROJECT") or not numbers:
             return
         try:
-            for path in self.receipts_dir.glob("train-*.json"):
+            for path in self.documents.files(self.receipts_dir):
                 if path == self.path:
                     continue
-                receipt = json.loads(path.read_text(encoding="utf-8"))
+                receipt = self.documents.read(path.read_bytes())
                 if (not isinstance(receipt, dict) or receipt.get("schema_version") != SCHEMA
                         or not isinstance(receipt.get("prs"), dict)):
                     raise ValueError("RECEIPT_SHAPE")

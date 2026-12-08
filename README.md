@@ -261,6 +261,7 @@ Unknown keys are refused.
 | `repo` | required | `owner/name` |
 | `base` | `"main"` | branch pull requests land on |
 | `demand_driver` | `""` | optional trusted Python `module:factory` selecting rounds under the existing owner lock |
+| `document_source` | unset | source file supplying `encode` and `read` for stored `.nym` documents ([source interface](docs/DOCUMENT_SOURCE.md)) |
 | `clone`, `state_dir` | under `~/.local/share/svrf` | the train's clone; its state, receipts, slots, logs, lock |
 | `gate.commands` | required | shell commands run in the folded tree; green iff all exit 0 |
 | `gate.setup` | `[]` | run first, under one lock shared by all slots (dependency caches) |

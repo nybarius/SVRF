@@ -75,6 +75,7 @@ class Config:
     base: str = "main"
     clone: Path = Path("~/.local/share/svrf/clone")
     state_dir: Path = Path("~/.local/share/svrf/state")
+    document_source: Path | None = None
     remote: str = "origin"
     git_name: str = "svrf"
     git_email: str = "svrf@localhost"
@@ -119,7 +120,7 @@ class Config:
 
 _SECTIONS = {"gate": GateConfig, "train": TrainConfig, "history": HistoryConfig, "ui": UiConfig,
              "merge": MergeConfig}
-_TOP = {"repo", "base", "clone", "state_dir", "remote", "git_name", "git_email", "hold_label", "admission_command", "demand_driver"}
+_TOP = {"repo", "base", "clone", "state_dir", "remote", "git_name", "git_email", "hold_label", "admission_command", "demand_driver", "document_source"}
 
 
 def from_dict(value: dict, *, root: Path | None = None) -> Config:
@@ -183,8 +184,10 @@ def from_dict(value: dict, *, root: Path | None = None) -> Config:
     limit = kwargs["train"].snapshot_limit
     if type(limit) is not int or limit < 1:
         raise ConfigError("[train] snapshot_limit must be a positive whole count")
-    for key in ("clone", "state_dir"):
-        if key in kwargs:
+    for key in ("clone", "state_dir", "document_source"):
+        if key in kwargs and kwargs[key] is not None:
+            if key == "document_source" and (not isinstance(kwargs[key], (str, Path)) or not str(kwargs[key]).strip()):
+                raise ConfigError("document_source must name a source file")
             path = Path(os.path.expandvars(str(kwargs[key]))).expanduser()
             if root is not None and not path.is_absolute():
                 path = root / path
