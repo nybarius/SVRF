@@ -134,6 +134,32 @@ class OriginalDocuments(unittest.TestCase):
         returned = line / "lines" / "train" / "attempts" / "pr7" / ("a" * 40) / attempt.path.name
         self.assertEqual(returned.read_bytes(), attempt.path.read_bytes())
 
+
+    def test_public_receipt_export_reads_both_documents_and_keeps_its_allow_list(self):
+        import importlib.util
+        source = Path(__file__).resolve().parents[1] / "demo/anonymize_receipts.py"
+        spec = importlib.util.spec_from_file_location("document_sample_export", source)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        receipts = self.root / "input"
+        receipts.mkdir()
+        value = {"started": "20261208T000000Z", "requested": [700],
+                 "prs": {"700": {"number": 700, "title": "private text", "head_ref": "private"}},
+                 "document_source": self.documents.identity}
+        (receipts / "train-1.json").write_text(json.dumps(value))
+        (receipts / "train-2.nym").write_bytes(self.documents.bytes(value))
+        out = self.root / "public"
+        self.assertEqual(module.main([str(receipts), str(out), "--document-source", str(self.source)]), 0)
+        files = sorted(out.glob("*.json"))
+        self.assertEqual(len(files), 2)
+        values = [json.loads(path.read_bytes()) for path in files]
+        self.assertEqual(values[0], values[1])
+        self.assertEqual(values[0]["requested"], [101])
+        for path in files:
+            self.assertNotIn("private text", path.read_text())
+            self.assertNotIn("document_source", path.read_text())
+
+
     def test_original_progress_chain_accepts_mixed_documents_without_rewriting_history(self):
         first = {"schema": "progress/1", "kind": "begin", "sequence": 0, "previous": None,
                  "wall": 1.0, "monotonic": 1.0, "pid": 1, "lane": "one", "pr": 7,

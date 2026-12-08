@@ -41,3 +41,5 @@ SVRF_TEST_DOCUMENT_SOURCE=/absolute/path/document.py \
 Those controls exercise the actual state writer, cold state read, CLI views,
 receipt retention, terminal attempt return and mixed progress chain. They do not
 substitute a sample parser for the supplied implementation.
+
+The sample exporter accepts the same `--document-source` path and reads both saved formats through `Documents`. Its existing allow list still owns which fields reach the public JSON samples; source metadata and private fields are not copied.
