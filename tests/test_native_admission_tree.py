@@ -9,6 +9,8 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -65,7 +67,7 @@ class NativeMergeRead(unittest.TestCase):
         # receiver, Git object reader and commit writer, not a replacement merger.
         source = "import json,os\n" + (
             "value = {'status': " + repr(status) + ", 'base': os.environ['SVRF_MERGE_THEIRS'], "
-            "'head': os.environ['SVRF_MERGE_OURS'], 'ancestor_override': None, "
+            "'head': os.environ['SVRF_MERGE_OURS'], 'ancestor_override': os.environ.get('SVRF_MERGE_ANCESTOR'), "
             "'lane_order': [os.environ['SVRF_MERGE_OURS'], os.environ['SVRF_MERGE_THEIRS']], "
             "'tree': " + repr(self.tree if status == "CLEAN" else None) + ", "
             "'conflicts': " + repr(["example.py"] if status == "CONFLICT" else []) + ", "
@@ -177,6 +179,12 @@ class NativeMergeRead(unittest.TestCase):
         result = Admission(self.repo, tree_provider=provider)(self.head, self.base)
         self.assertEqual(result["verdict"], "HELD")
         self.assertEqual(result["residuals"], ["merge:CONFLICT:example.py"])
+
+    def test_original_process_owner_transports_the_exact_replay_ancestor(self):
+        read = self.provider().observe(self.base, self.head, required=True, ancestor_override=self.common)
+        self.assertEqual(read["status"], "CLEAN", json.dumps(read, sort_keys=True))
+        self.assertEqual((read["head"], read["base"], read["ancestor_override"]),
+                         (self.base, self.head, self.common))
 
 
 class ReceiptBoundary(unittest.TestCase):
@@ -311,6 +319,17 @@ class ReceiptBoundary(unittest.TestCase):
         self.assertEqual(absent["conflicts"], [])
         self.assertEqual(absent["unreadable"][0]["reason"], "PROVIDER_NOT_CONFIGURED")
 
+    def test_required_fold_cannot_consult_text_with_a_propose_only_provider(self):
+        class OldProvider:
+            def propose(self, *args, **kwargs):
+                raise AssertionError("propose cannot stand in for the required observation")
+        self.repo.union_step = self.no_text
+        owner = Train(self.repo, object(), object(), receipts=self.root / "receipts",
+                      tree_provider=OldProvider(), pr_comments=False, status_checks=False)
+        step, record = owner.merge_step(self.base, self.head, "preview", native_required=True)
+        self.assertEqual(step.status, "FAILED")
+        self.assertEqual(record["merge"]["read_failure"], "PROVIDER_OBSERVATION_REQUIRED")
+
     def test_same_head_snapshot_and_restart_keep_the_observed_requirement_without_address(self):
         os.environ.pop("METON_MERGE_PROJECT", None)
         git(self.work, "remote", "add", "origin", str(self.work))
@@ -356,6 +375,45 @@ class ReceiptBoundary(unittest.TestCase):
         changed = {"number": 1, "headRefOid": self.base}
         self.assertEqual(native_heads(state, [changed]), {})
 
+    def test_first_unavailable_native_read_keeps_its_requirement_through_restart(self):
+        os.environ.pop("METON_MERGE_PROJECT", None)
+        self.repo.merge_preview = self.no_text
+        state = self.root / "state"
+        row = {"number": 1, "headRefOid": self.head}
+        owner = Daemon(self.repo, object(), object(), Admission(self.repo, tree_provider=self.supplied("UNOBSERVED")),
+                       state_dir=state, receipts=self.root / "receipts")
+        attempt = AdmissionAttempt(state, 1, self.head, self.base)
+        def original_read():
+            started = time.monotonic()
+            value, failure = owner._read_admission(row, self.base)
+            return value, failure, time.monotonic() - started
+        value, failure, _ = attempt.run(original_read)
+        self.assertIsNone(value)
+        self.assertIsInstance(failure, ReadFailed)
+        retained_attempt = attempt.snapshot()
+        self.assertEqual(retained_attempt["read_failure"]["read_basis"]["merge"], self.receipt("UNOBSERVED"))
+        self.assertEqual(native_heads(state, [row]), {1: self.head})
+        resumed = {**row, "native_tree_head": self.head}
+        tree = self.tree
+        class Legacy:
+            def observe(self, *args, **kwargs):
+                return {"status": "LEGACY", "tree": tree, "conflicts": []}
+        for provider, reason in ((None, "PROVIDER_NOT_CONFIGURED"), (Legacy(), "PROVIDER_OBSERVATION_REQUIRED")):
+            restarted = Daemon(self.repo, object(), object(), Admission(self.repo, tree_provider=provider),
+                               state_dir=state, receipts=self.root / "receipts")
+            value, failure = restarted._read_admission(resumed, self.base)
+            self.assertIsNone(value)
+            self.assertIsInstance(failure, ReadFailed)
+            self.assertIn(reason, failure.reason)
+            self.assertEqual(failure.read_basis["merge"]["head"], self.head)
+            self.assertEqual(failure.read_basis["merge"]["base"], self.base)
+        self.assertEqual(native_heads(state, [{"number": 1, "headRefOid": self.common}]), {})
+        for part, key in (("read_basis", "base"), ("merge", "head")):
+            foreign = json.loads(json.dumps(retained_attempt))
+            basis = foreign["read_failure"]["read_basis"]
+            (basis if part == "read_basis" else basis["merge"])[key] = self.common
+            self.assertEqual(native_heads(self.root / "absent", [row], [foreign]), {})
+
     def test_reader_revision_reopens_same_base_conflict_through_existing_source_fingerprint(self):
         provider = TreeCommand("first-command", self.work)
         admission = Admission(self.repo, tree_provider=provider)
@@ -392,6 +450,209 @@ class ReceiptBoundary(unittest.TestCase):
         (history / "original.json").write_text("not json\n")
         with self.assertRaises(ReadFailed):
             native_heads(state, rows)
+
+
+class RepairReceiptBoundary(unittest.TestCase):
+    """Original repair consumers receive decoded fixtures and write real Git objects."""
+
+    setUp = NativeMergeRead.setUp
+    snapshot = NativeMergeRead.snapshot
+    no_text = NativeMergeRead.no_text
+    receipt = ReceiptBoundary.receipt
+    receive = ReceiptBoundary.receive
+    supplied = ReceiptBoundary.supplied
+
+    def owner(self, status="CLEAN"):
+        self.effects = []
+        self.repo.main_sha = lambda: self.base
+        self.repo.union_step = self.no_text
+        self.repo.repair_step = self.no_text
+        self.repo.merge_preview = self.no_text
+        self.repo.push_branch = lambda commit, ref: self.effects.append(("push", commit, ref))
+        gh = SimpleNamespace(pull=lambda number: {"state": "open", "head_sha": self.base},
+            open_pr=lambda *args: self.effects.append(("open", *args)) or 2,
+            comment=lambda *args: self.effects.append(("comment", *args)),
+            close=lambda *args: self.effects.append(("close", *args)))
+        provider = self.supplied(status)
+        owner = Daemon(self.repo, gh, object(), Admission(self.repo, tree_provider=provider),
+            state_dir=self.root / "state", receipts=self.root / "receipts",
+            train_options={"tree_provider": provider, "pr_comments": False, "status_checks": False})
+        row = {"number": 1, "headRefOid": self.head, "headRefName": "topic", "title": "one change",
+               "native_tree_head": self.head}
+        summary = {"at": "original-observation", "held": [], "held_rows": [], "retry_later": [],
+                   "reasons": {}, "repaired": [], "restacked": [], "relanded": []}
+        return owner, row, owner.load_state(), summary
+
+    def test_repair_pushes_the_observed_tree_and_original_pair_of_parents(self):
+        owner, row, state, summary = self.owner()
+        owner.repair(row, "STALE_BASE", ["github:NOT_MERGEABLE"], state, summary)
+        self.assertEqual(len(self.effects), 1)
+        effect, commit, ref = self.effects[0]
+        self.assertEqual((effect, ref), ("push", "topic"))
+        self.assertEqual(self.repo.tree(commit), self.tree)
+        self.assertEqual(self.repo.parents(commit), [self.head, self.base])
+        self.assertEqual(summary["repair_merges"][0]["merge"], self.receipt())
+        self.assertEqual(self.snapshot(), self.before)
+
+    def record_tick(self, owner, summary):
+        summary.update({"admission_seconds": {}, "admitted": [], "merged": [], "inflight": [], "receipts": []})
+        owner._write_tick_receipt(summary)
+
+    def test_repaired_head_keeps_native_custody_after_the_provider_disappears(self):
+        owner, row, state, summary = self.owner()
+        owner.repair(row, "STALE_BASE", [], state, summary)
+        final = self.effects[0][1]
+        self.record_tick(owner, summary)
+        returned = {"number": 1, "headRefOid": final}
+        retained = native_heads(owner.state_dir, [returned], receipts=owner.receipts)
+        self.assertEqual(retained, {1: final})
+        returned["native_tree_head"] = retained[1]
+        restarted = Daemon(self.repo, object(), object(), Admission(self.repo),
+                          state_dir=owner.state_dir, receipts=owner.receipts)
+        value, failure = restarted._read_admission(returned, self.base)
+        self.assertIsNone(value)
+        self.assertIsInstance(failure, ReadFailed)
+        self.assertIn("PROVIDER_NOT_CONFIGURED", failure.reason)
+        self.assertEqual(native_heads(owner.state_dir, [{"number": 1, "headRefOid": self.common}],
+                                      receipts=owner.receipts), {})
+
+    def test_reland_and_restack_keep_the_observed_tree_and_successor_requirement(self):
+        self.no_merge_tree()
+        case = self
+        calls = []
+        class OriginalReturns:
+            def observe(self, ours, theirs, **options):
+                calls.append((ours, theirs, options))
+                value = {**case.receipt(), "head": ours, "base": theirs,
+                         "lane_order": [ours, theirs], "ancestor_override": options.get("ancestor_override")}
+                return TreeCommand("unused", case.work)._receive(ours, theirs, 0, json.dumps(value), "",
+                    ancestor_override=options.get("ancestor_override"))
+        for operation, failed_comment in (("reland", False), ("restack", False),
+                                          ("reland", True), ("restack", True)):
+            with self.subTest(operation=operation, failed_comment=failed_comment):
+                calls.clear()
+                owner, row, state, summary = self.owner()
+                supplied = OriginalReturns()
+                owner.train_options["tree_provider"] = supplied
+                owner.admission = Admission(self.repo, tree_provider=supplied)
+                if failed_comment:
+                    def rejected_comment(*arguments):
+                        self.effects.append(("comment", *arguments))
+                        raise ReadFailed("GITHUB_POST_UNOBSERVED")
+                    owner.gh.comment = rejected_comment
+                if operation == "reland":
+                    owner.reland(row, "UNORDERED", state, summary)
+                else:
+                    owner.restack(row, {"new_number": 3, "ref": "ordered", "head": self.common}, state, summary)
+                self.assertEqual([effect[0] for effect in self.effects],
+                                 ["push", "open", "comment"] if failed_comment else ["push", "open", "comment", "close"])
+                if failed_comment:
+                    self.assertEqual(summary["retry_later"], [1])
+                final = self.effects[0][1]
+                self.assertEqual(self.repo.tree(final), self.tree)
+                self.assertEqual(self.repo.parents(final), [self.base])
+                self.assertEqual(calls[0][:2], (self.head, self.base))
+                self.assertTrue(all(read[2]["required"] for read in calls))
+                if operation == "restack":
+                    self.assertEqual(calls[1][:2], (self.base, self.head))
+                    self.assertEqual(calls[1][2]["ancestor_override"], self.common)
+                self.record_tick(owner, summary)
+                self.assertEqual(native_heads(owner.state_dir, [{"number": 2, "headRefOid": final}],
+                                              receipts=owner.receipts), {2: final})
+        self.assertEqual(self.snapshot(), self.before)
+
+    def test_every_repair_route_retains_native_conflict_or_missing_read_before_any_effect(self):
+        for status in ("CONFLICT", "UNOBSERVED"):
+            for operation in ("repair", "reland", "restack"):
+                with self.subTest(status=status, operation=operation):
+                    owner, row, state, summary = self.owner(status)
+                    if operation == "repair":
+                        owner.repair(row, "STALE_BASE", [], state, summary)
+                    elif operation == "reland":
+                        owner.reland(row, "UNORDERED", state, summary)
+                    else:
+                        owner.restack(row, {"new_number": 2, "ref": "ordered", "head": self.common}, state, summary)
+                    self.assertEqual(self.effects, [])
+                    self.assertEqual(summary["repair_merges"][0]["merge"], self.receipt(status))
+                    if status == "CONFLICT":
+                        self.assertEqual(summary["held"], [1])
+                        self.assertEqual(state["held"]["1"]["merge"], self.receipt(status))
+                        self.assertEqual(state["held"]["1"]["paths"], ["example.py"])
+                    else:
+                        self.assertEqual(summary["held"], [])
+                        self.assertEqual(summary["retry_later"], [1])
+                        self.assertIn("READER_SOURCE_UNOBSERVED", summary["reasons"]["1"])
+        self.assertEqual(self.snapshot(), self.before)
+
+    def replay_provider(self, status="CLEAN"):
+        case = self
+        class OriginalReturn:
+            def observe(self, ours, theirs, **options):
+                case.assertEqual((ours, theirs, options["ancestor_override"]),
+                                 (case.base, case.head, case.common))
+                case.assertTrue(options["required"])
+                value = {**case.receipt(status), "head": ours, "base": theirs,
+                         "lane_order": [ours, theirs], "ancestor_override": case.common}
+                return TreeCommand("unused", case.work)._receive(ours, theirs,
+                    {"CLEAN": 0, "CONFLICT": 1, "UNOBSERVED": 126}[status], json.dumps(value), "",
+                    ancestor_override=case.common)
+        return OriginalReturn()
+
+    def no_merge_tree(self):
+        original = self.repo._run
+        def read(*args, **kwargs):
+            self.assertNotIn("merge-tree", args, "replay reacquired the textual donor")
+            return original(*args, **kwargs)
+        self.repo._run = read
+
+    def test_restack_receives_original_parent_and_preserves_author_message_and_linear_history(self):
+        self.no_merge_tree()
+        result = self.repo.restack(self.common, self.head, self.base,
+                                  tree_provider=self.replay_provider(), native_required=True)
+        self.assertEqual(result.status, "CLEAN")
+        self.assertEqual(result.tree, self.tree)
+        self.assertEqual(len(result.commits), 1)
+        self.assertEqual(self.repo.parents(result.commits[0]), [self.base])
+        fields = "--format=%an%x00%ae%x00%aI%x00%B"
+        self.assertEqual(git(self.work, "log", "-1", fields, result.commits[0]),
+                         git(self.work, "log", "-1", fields, self.head))
+        self.assertEqual(result.observations[0]["merge"]["ancestor_override"], self.common)
+        self.assertEqual(self.snapshot(), self.before)
+
+    def test_restack_keeps_exact_native_refusal_and_does_not_reacquire_text(self):
+        self.no_merge_tree()
+        for status, expected in (("CONFLICT", "CONFLICT"), ("UNOBSERVED", "FAILED")):
+            with self.subTest(status=status):
+                result = self.repo.restack(self.common, self.head, self.base,
+                    tree_provider=self.replay_provider(status), native_required=True)
+                self.assertEqual(result.status, expected)
+                self.assertEqual(result.commits, [])
+                self.assertEqual(result.observations[0]["merge"]["witness"], self.receipt(status)["witness"])
+                self.assertEqual(result.observations[0]["merge"]["ancestor_override"], self.common)
+        missing = self.repo.restack(self.common, self.head, self.base, native_required=True)
+        self.assertEqual(missing.status, "FAILED")
+        self.assertIn("PROVIDER_NOT_CONFIGURED", missing.reason)
+        class Legacy:
+            def observe(inner, *args, **kwargs):
+                return {"status": "LEGACY", "tree": self.tree, "conflicts": []}
+        lost = self.repo.restack(self.common, self.head, self.base, tree_provider=Legacy(), native_required=True)
+        self.assertEqual(lost.status, "FAILED")
+        self.assertIn("PROVIDER_OBSERVATION_REQUIRED", lost.reason)
+        self.assertEqual(self.snapshot(), self.before)
+
+    def test_replay_override_cannot_be_lost_or_rebound_at_the_receiver(self):
+        original = {**self.receipt(), "ancestor_override": self.common}
+        receiver = TreeCommand("unused", self.work)
+        for value in ({**original, "ancestor_override": None},
+                      {**original, "ancestor_override": self.base}):
+            read = receiver._receive(self.head, self.base, 0, json.dumps(value), "",
+                                     ancestor_override=self.common)
+            self.assertEqual(read["status"], "UNOBSERVED")
+            self.assertEqual(read["provider_return"], value)
+        for ancestor in ("foreign", self.tree, "f" * 40):
+            read = receiver.observe(self.head, self.base, required=True, ancestor_override=ancestor)
+            self.assertEqual(read["status"], "UNOBSERVED")
+            self.assertEqual(read["read_failure"], "MERGE_ANCESTOR_UNREAD")
 
 
 if __name__ == "__main__":

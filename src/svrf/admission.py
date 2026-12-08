@@ -187,9 +187,13 @@ class Admission:
                           "read_failure": "PROVIDER_FAILED:" + type(error).__name__}
         elif required:
             native = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                      "head": head, "base": base, "ancestor_override": None,
                       "read_failure": "PROVIDER_NOT_CONFIGURED"}
         if native is not None and native["status"] == "LEGACY":
             if required:
+                native = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                          "head": head, "base": base, "ancestor_override": None,
+                          "read_failure": "PROVIDER_OBSERVATION_REQUIRED", "provider_return": native}
                 raise ReadFailed("NATIVE_MERGE_TREE_UNOBSERVED:PROVIDER_OBSERVATION_REQUIRED",
                                  read_basis={"head": head, "base": base, "merge": native})
             native = None

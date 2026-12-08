@@ -23,7 +23,7 @@ from .rules import is_base_payload_id, union_attributes
 
 @dataclass
 class Step:
-    """One union step: CLEAN with the commit and tree it made, CONFLICT with the paths,
+    """One merge step: CLEAN with the commit and tree it made, CONFLICT with the paths,
     or FAILED with the read failure."""
 
     status: str
@@ -42,6 +42,8 @@ class Reland:
     commits: list[str] = field(default_factory=list)
     tree: str | None = None
     reason: str | None = None
+    conflicts: list[str] = field(default_factory=list)
+    observations: list[dict] = field(default_factory=list)
 
 
 def _never(path: str) -> bool:
@@ -368,29 +370,70 @@ class RealGit:
             return Reland("MISMATCH", tree=parent_tree, reason="RELAND_TREE_MISMATCH")
         return Reland("CLEAN", commits=commits, tree=parent_tree)
 
-    def restack(self, old_parent: str, child: str, onto: str) -> Reland:
+    def restack(self, old_parent: str, child: str, onto: str, *,
+                tree_provider=None, native_required: bool = False) -> Reland:
         """Replay `child`'s own commits (the non-merge commits after `old_parent`) onto
-        `onto`, one `merge-tree --write-tree` and `commit-tree` each (no checkout), keeping
+        `onto`, one merge read and `commit-tree` each (no checkout), keeping
         every commit's author and message. CONFLICT at the first one that does not apply;
         nothing partial is returned as CLEAN."""
+        observations = []
         try:
             own = self._out("rev-list", "--reverse", "--no-merges", f"{old_parent}..{child}").split()
             parent, commits = onto, []
             for commit in own:
-                done = self._run("merge-tree", "--write-tree", f"--merge-base={commit}^", parent, commit)
-                if done.returncode == 1:
-                    return Reland("CONFLICT", commits=commits, reason=f"RESTACK_CONFLICT:{commit}")
-                if done.returncode != 0:
-                    raise ReadFailed(f"GIT_FAILED:merge-tree:{done.returncode}:{done.stderr.strip()[:160]}")
-                tree = done.stdout.split("\n", 1)[0].strip()
+                observe = getattr(tree_provider, "observe", None)
+                merge = None
+                if native_required or callable(observe):
+                    original_parents = self.parents(commit)
+                    if not original_parents:
+                        raise ReadFailed(f"RESTACK_PARENT_UNOBSERVED:{commit}")
+                    ancestor = original_parents[0]
+                    try:
+                        if not callable(observe):
+                            failure = ("PROVIDER_NOT_CONFIGURED" if tree_provider is None
+                                       else "PROVIDER_OBSERVATION_REQUIRED")
+                            merge = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                                     "base": commit, "head": parent, "ancestor_override": ancestor,
+                                     "read_failure": failure}
+                        else:
+                            merge = observe(parent, commit, required=native_required,
+                                            ancestor_override=ancestor)
+                    except Exception as error:
+                        merge = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                                 "base": commit, "head": parent, "ancestor_override": ancestor,
+                                 "read_failure": "PROVIDER_FAILED:" + type(error).__name__}
+                    if merge["status"] == "LEGACY":
+                        merge = ({"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                                  "base": commit, "head": parent, "ancestor_override": ancestor,
+                                  "provider_return": merge, "read_failure": "PROVIDER_OBSERVATION_REQUIRED"}
+                                 if native_required else None)
+                    if merge is not None:
+                        native_required = True
+                        observations.append({"commit": commit, "parent": parent, "merge": merge})
+                        if merge["status"] == "CONFLICT":
+                            return Reland("CONFLICT", commits=commits, conflicts=merge["conflicts"],
+                                          reason=f"RESTACK_CONFLICT:{commit}", observations=observations)
+                        if merge["status"] != "CLEAN":
+                            return Reland("FAILED", commits=commits, observations=observations,
+                                          reason="NATIVE_MERGE_TREE_UNOBSERVED:" + merge["read_failure"])
+                        tree = merge["tree"]
+                        if self._out("cat-file", "-t", tree) != "tree":
+                            raise ReadFailed("PROVIDER_TREE_UNOBSERVED")
+                if merge is None:
+                    done = self._run("merge-tree", "--write-tree", f"--merge-base={commit}^", parent, commit)
+                    if done.returncode == 1:
+                        return Reland("CONFLICT", commits=commits, reason=f"RESTACK_CONFLICT:{commit}")
+                    if done.returncode != 0:
+                        raise ReadFailed(f"GIT_FAILED:merge-tree:{done.returncode}:{done.stderr.strip()[:160]}")
+                    tree = done.stdout.split("\n", 1)[0].strip()
                 name, email, date, message = self._out(
                     "log", "-1", "--format=%an%x00%ae%x00%aI%x00%B", commit).split("\x00", 3)
                 env = {**self.env, "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email, "GIT_AUTHOR_DATE": date}
                 parent = self._out("commit-tree", tree, "-p", parent, "-F", "-", input=message, env=env)
                 commits.append(parent)
-            return Reland("CLEAN", commits=commits, tree=self.tree(parent))
+            return Reland("CLEAN", commits=commits, tree=self.tree(parent), observations=observations)
         except ReadFailed as failure:
-            return Reland("FAILED", reason=failure.reason)
+            return Reland("FAILED", reason=failure.reason, observations=observations)
 
     # ---- writes
 

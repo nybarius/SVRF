@@ -120,6 +120,69 @@ class _LandingRevisionRefused(ReadFailed):
         self.occurrence = occurrence
 
 
+def merge_step(git, tree_provider, acc: str, head: str, message: str, *,
+               native_required: bool = False, legacy_step=None):
+    """Receive the same merge occurrence for folds, repairs, and ordered histories."""
+    try:
+        required = native_required or Train._native_tree_required(head)
+    except ReadFailed as failure:
+        return Step("FAILED", reason=failure.reason), {}
+    observe = getattr(tree_provider, "observe", None)
+    legacy = None
+    if required or callable(observe):
+        try:
+            if not callable(observe):
+                reason = "PROVIDER_NOT_CONFIGURED" if tree_provider is None else "PROVIDER_OBSERVATION_REQUIRED"
+                merge = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                         "base": acc, "head": head, "ancestor_override": None,
+                         "read_failure": reason}
+            else:
+                prepared = None
+                if required:
+                    if git.is_ancestor(acc, head):
+                        prepared = head
+                    elif git.is_ancestor(head, acc):
+                        prepared = acc
+                merge = observe(head, acc, required=required, prepared_commit=prepared)
+        except Exception as error:
+            merge = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                     "base": acc, "head": head, "ancestor_override": None,
+                     "read_failure": "PROVIDER_FAILED:" + type(error).__name__}
+        if required and merge["status"] == "LEGACY":
+            merge = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                     "base": acc, "head": head, "ancestor_override": None,
+                     "provider_return": merge, "read_failure": "PROVIDER_OBSERVATION_REQUIRED"}
+        if merge["status"] == "LEGACY":
+            legacy = (merge["tree"], None)
+        else:
+            record = {"native_tree_required": True, "merge": merge}
+            if merge["status"] == "CLEAN":
+                step = git.observed_step(acc, head, merge["tree"], message)
+            elif merge["status"] == "CONFLICT":
+                step = Step("CONFLICT", conflicts=merge["conflicts"])
+            else:
+                step = Step("FAILED", reason="NATIVE_MERGE_TREE_UNOBSERVED:" + merge["read_failure"])
+            record["tree_source"] = "unobserved" if step.status == "FAILED" else "provider"
+            if step.status == "FAILED":
+                record["tree_provider"] = step.reason
+            return step, record
+    step = (legacy_step or git.union_step)(acc, head, message)
+    if step.status != "CLEAN" or tree_provider is None or step.commit in (acc, head):
+        return step, {}
+    try:
+        proposed, reason = legacy if legacy is not None else tree_provider.propose(head, acc)
+    except Exception as error:
+        proposed, reason = None, f"PROVIDER_FAILED:{type(error).__name__}"
+    if reason is None and proposed != step.tree:
+        reason = "PROVIDER_MISMATCH"
+    record = {"tree_source": "git" if reason else "provider"}
+    if reason:
+        record["tree_provider"] = reason
+        if proposed is not None:
+            record["proposed_tree"] = proposed
+    return step, record
+
+
 class Train:
     def __init__(self, git, github, gate, *, receipts: Path, jobs: int = 1, family_size: int | str = 8,
                  family_cap: int = 8,
@@ -439,89 +502,19 @@ class Train:
         return True
 
     def merge_step(self, acc: str, head: str, message: str, *, native_required: bool = False):
-        """Receive the provider beside Git's original step.
-
-        A native-family address requires that return, including for fast forwards.
-        Other heads retain the optional provider and its existing Git fallback.
-        """
-        try:
-            required = native_required or self._native_tree_required(head)
-        except ReadFailed as failure:
-            return Step("FAILED", reason=failure.reason), {}
-        required_record = {"native_tree_required": True} if required else {}
-        if required and self.tree_provider is None:
-            return Step("FAILED", reason="NATIVE_MERGE_TREE_UNOBSERVED:PROVIDER_NOT_CONFIGURED"), required_record
-        legacy = None
-        observe = getattr(self.tree_provider, "observe", None)
-        if callable(observe):
-            try:
-                prepared = None
-                if required:
-                    if self.git.is_ancestor(acc, head):
-                        prepared = head
-                    elif self.git.is_ancestor(head, acc):
-                        prepared = acc
-                merge = observe(head, acc, required=required, prepared_commit=prepared)
-            except Exception as error:
-                merge = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
-                         "base": acc, "head": head,
-                         "read_failure": "PROVIDER_FAILED:" + type(error).__name__}
-            if required and merge["status"] == "LEGACY":
-                merge = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
-                         "base": acc, "head": head, "provider_return": merge,
-                         "read_failure": "PROVIDER_OBSERVATION_REQUIRED"}
-            if merge["status"] == "LEGACY":
-                legacy = (merge["tree"], None)
-            else:
-                record = {"native_tree_required": True, "merge": merge}
-                if merge["status"] == "CLEAN":
-                    step = self.git.observed_step(acc, head, merge["tree"], message)
-                elif merge["status"] == "CONFLICT":
-                    step = Step("CONFLICT", conflicts=merge["conflicts"])
-                else:
-                    step = Step("FAILED", reason="NATIVE_MERGE_TREE_UNOBSERVED:" + merge["read_failure"])
-                record["tree_source"] = "unobserved" if step.status == "FAILED" else "provider"
-                if step.status == "FAILED":
-                    record["tree_provider"] = step.reason
-                with self.lock:
-                    counts = self.receipt["tree_provider"]
-                    counts["consulted"] += 1
-                    source = record["tree_source"]
-                    counts[source] = counts.get(source, 0) + 1
-                    if step.status == "FAILED":
-                        key = reason_class(step.reason)
-                        counts["reasons"][key] = counts["reasons"].get(key, 0) + 1
-                return step, record
-        step = self.git.union_step(acc, head, message)
-        if step.status != "CLEAN" or (not required and
-                (self.tree_provider is None or step.commit in (acc, head))):
-            return step, required_record
-        try:
-            proposed, reason = (legacy if legacy is not None and not required else
-                self.tree_provider.propose(head, acc, **(
-                    {"required": True, "prepared_commit": step.commit} if required else {})))
-        except Exception as error:
-            proposed, reason = None, f"PROVIDER_FAILED:{type(error).__name__}"
-        if reason is None and proposed != step.tree:
-            reason = "PROVIDER_MISMATCH"
-        if required and reason is not None and not reason:
-            reason = "PROVIDER_READ_UNOBSERVED"
-        record = {"tree_source": "unobserved" if required and reason else "git" if reason else "provider"}
-        if required:
-            record["native_tree_required"] = True
-        if reason:
-            record["tree_provider"] = reason
-            if proposed is not None:
-                record["proposed_tree"] = proposed
-        with self.lock:
-            counts = self.receipt["tree_provider"]
-            counts["consulted"] += 1
-            counts[record["tree_source"]] = counts.get(record["tree_source"], 0) + 1
-            if reason:
-                key = reason_class(reason)
-                counts["reasons"][key] = counts["reasons"].get(key, 0) + 1
-        if required and reason:
-            return Step("FAILED", reason="NATIVE_MERGE_TREE_UNOBSERVED:" + reason), record
+        """Count the shared merge reader's original return in this train receipt."""
+        step, record = merge_step(self.git, self.tree_provider, acc, head, message,
+                                  native_required=native_required)
+        if "tree_source" in record:
+            with self.lock:
+                counts = self.receipt.setdefault("tree_provider", {
+                    "consulted": 0, "provider": 0, "git": 0, "reasons": {}})
+                counts["consulted"] += 1
+                source = record["tree_source"]
+                counts[source] = counts.get(source, 0) + 1
+                if record.get("tree_provider"):
+                    key = reason_class(record["tree_provider"])
+                    counts["reasons"][key] = counts["reasons"].get(key, 0) + 1
         return step, record
 
     # ---- planning and gating

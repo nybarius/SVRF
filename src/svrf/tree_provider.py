@@ -9,6 +9,7 @@ not merge files. Every invocation retains the original command-process owner.
     SVRF_MERGE_OURS     the pull request's head (git's "ours")
     SVRF_MERGE_THEIRS   the base, or the fold so far (git's "theirs")
     SVRF_MERGE_BASES    their merge bases (`git merge-base --all`), space separated
+    SVRF_MERGE_ANCESTOR the exact original parent when replaying one commit
     SVRF_CLONE          the clone the command runs in (also its working directory)
     SVRF_MERGE_PREPARED_COMMIT  the original Git step's prepared commit, when supplied
     SVRF_NATIVE_TREE_REQUIRED  1 when an enrolled head requires its native return;
@@ -50,7 +51,8 @@ class TreeCommand:
         return done.stdout.split()
 
     def _invoke(self, ours: str, theirs: str, *, required: bool = False,
-                prepared_commit: str | None = None, cancelled=None) -> tuple[int | None, str, str, str | None]:
+                prepared_commit: str | None = None, cancelled=None,
+                ancestor_override: str | None = None) -> tuple[int | None, str, str, str | None]:
         if cancelled is not None and cancelled.is_set():
             return None, "", "", "ADMISSION_CANCELLED"
         bases = self._merge_bases(ours, theirs)
@@ -58,6 +60,16 @@ class TreeCommand:
             return None, "", "", "MERGE_BASES_UNREAD"
         env = {**os.environ, "SVRF_MERGE_OURS": ours, "SVRF_MERGE_THEIRS": theirs,
                "SVRF_MERGE_BASES": " ".join(bases), "SVRF_CLONE": str(self.root)}
+        if ancestor_override is not None:
+            if not isinstance(ancestor_override, str) or not TREE_ID.fullmatch(ancestor_override):
+                return None, "", "", "MERGE_ANCESTOR_UNREAD"
+            read = subprocess.run(["git", "-C", str(self.root), "cat-file", "-t", ancestor_override],
+                                  capture_output=True, text=True)
+            if read.returncode or read.stdout.strip() != "commit":
+                return None, "", "", "MERGE_ANCESTOR_UNREAD"
+            env["SVRF_MERGE_ANCESTOR"] = ancestor_override
+        else:
+            env.pop("SVRF_MERGE_ANCESTOR", None)
         # Enrollment was already observed by the consumer. A disappearing address
         # must not let the command choose its optional legacy route.
         if required:
@@ -115,23 +127,26 @@ class TreeCommand:
         return lines[0], None
 
     def observe(self, ours: str, theirs: str, *, required: bool = False,
-                prepared_commit: str | None = None, cancelled=None) -> dict:
+                prepared_commit: str | None = None, cancelled=None,
+                ancestor_override: str | None = None) -> dict:
         """Receive one source-bound merge result from the configured command.
 
         Full JSON returns carry their original conflict pair or unavailable read.
         A plain tree id identifies the older comparison protocol explicitly.
         """
         code, stdout, stderr, reason = self._invoke(
-            ours, theirs, required=required, prepared_commit=prepared_commit, cancelled=cancelled)
-        return self._receive(ours, theirs, code, stdout, stderr, reason)
+            ours, theirs, required=required, prepared_commit=prepared_commit, cancelled=cancelled,
+            ancestor_override=ancestor_override)
+        return self._receive(ours, theirs, code, stdout, stderr, reason,
+                             ancestor_override=ancestor_override)
 
     def _receive(self, ours: str, theirs: str, code: int | None, stdout: str,
-                 stderr: str, reason: str | None = None) -> dict:
+                 stderr: str, reason: str | None = None, *, ancestor_override: str | None = None) -> dict:
         """Check the returned source and existing tree, retaining the complete result."""
 
         def unavailable(failure, value=None):
             return {"status": "UNOBSERVED", "tree": None, "conflicts": [],
-                    "head": ours, "base": theirs, "ancestor_override": None,
+                    "head": ours, "base": theirs, "ancestor_override": ancestor_override,
                     "read_failure": failure,
                     "provider_return": value if value is not None else {
                         "exit": code, "stdout": stdout, "stderr": stderr}}
@@ -147,7 +162,7 @@ class TreeCommand:
         except (ValueError, TypeError, RecursionError):
             return unavailable(f"PROVIDER_OUTPUT_UNOBSERVED:{code}")
         if (not isinstance(value, dict) or value.get("base") != theirs
-                or value.get("head") != ours or value.get("ancestor_override") is not None
+                or value.get("head") != ours or value.get("ancestor_override") != ancestor_override
                 or ("lane_order" in value and value["lane_order"] != [ours, theirs])):
             return unavailable("PROVIDER_OCCURRENCE_UNOBSERVED", value)
         status = value.get("status")

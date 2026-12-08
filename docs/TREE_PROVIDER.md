@@ -1,7 +1,7 @@
 # A tree provider for admission and family merges
 
 The configured `[merge] tree_command` serves admission, pairwise compatibility,
-and each family merge step. It runs in the train's clone with both source
+family merges, repair, re-land, and restack. It runs in the train's clone with both source
 commits and their merge bases. The command can return a complete JSON merge
 observation, or use the original plain tree-id comparison protocol.
 
@@ -24,6 +24,7 @@ head still requires its native provider.
 | `SVRF_CLONE` | The clone and working directory |
 | `SVRF_NATIVE_TREE_REQUIRED` | `1` when the original head requirement must survive a moved address |
 | `SVRF_MERGE_PREPARED_COMMIT` | An already prepared commit, when one exists |
+| `SVRF_MERGE_ANCESTOR` | The exact original first parent when replaying a restacked commit; absent otherwise |
 
 A native JSON read does not require a text merge to produce a prepared commit.
 Fast forwards can supply the existing ancestor result. The original comparison
@@ -46,9 +47,12 @@ same result:
 
 Every result binds `base` to `SVRF_MERGE_THEIRS` and `head` to
 `SVRF_MERGE_OURS`. An optional `lane_order` must equal
-`[SVRF_MERGE_OURS, SVRF_MERGE_THEIRS]`; `ancestor_override`, when supplied,
-must be `null`. The provider owns the actual merge-base computation and its
-evidence.
+`[SVRF_MERGE_OURS, SVRF_MERGE_THEIRS]`. `ancestor_override` must equal
+`SVRF_MERGE_ANCESTOR` when that variable is present, and be absent or `null`
+otherwise. The override names an existing commit. A restack supplies the
+replayed commit's original first parent; it does not assert that this commit
+is a common ancestor of the current heads. The provider owns the merge read
+and its evidence.
 
 For example, a clean result is:
 
@@ -97,12 +101,26 @@ run `merge-tree` or `union_step` a second time. The original gate, fresh
 landing read, and comparison between the prepared tree and gated tree remain
 in force.
 
+Repair and re-land use the same merge-step function as the family fold.
+Restacking first receives the expected tree from that function, then replays
+each original child commit through the configured command. For those replay
+reads, `OURS` is the current replay parent and `THEIRS` is the original child
+commit; `SVRF_MERGE_ANCESTOR` is that child's original first parent. Git keeps
+the original author and message when it creates each linear replay commit.
+The final tree must still equal the previewed tree before publication. A
+native conflict or failed read at any replay stops before any branch push.
+
 Admission passes the head's native requirement into the existing train row.
 Planning, bisection, and later landing reads retain that same head requirement.
 The original admission-attempt files and train receipts restore it after a
-restart, even when the old address environment is absent. A changed head gets
-its own requirement. Losing the configured provider or receiving only a plain
-tree id cannot restore text fallback for a head already served natively.
+restart, even when the old address environment is absent. An original failed
+read's bound `read_failure.read_basis.merge` also retains that requirement;
+an unavailable read cannot silently reopen textual fallback. The existing tick
+receipts retain repair inputs and their actual output commit and tree, so the
+native requirement also reaches a repaired head and a published successor.
+A different head gets its own requirement. Losing the configured provider,
+its observation interface, or receiving only a plain tree id cannot restore
+text fallback for a head already served natively.
 
 The existing attempt fingerprint includes the admission preparation and the
 configured command's receiver, invocation, timeout, and process owner. A
@@ -117,7 +135,7 @@ read, Git still supplies the merge result. For family steps, Git's tree is
 compared with the proposed id; a different id retains Git's tree and records
 `PROVIDER_MISMATCH`. The in-process `propose` interface remains available.
 
-A required admission needs a source-bound observation. A plain id cannot
+A required merge needs a source-bound observation. A plain id cannot
 supply its original source pair or conflict evidence.
 
 ## Receipts
@@ -128,6 +146,11 @@ also retain their `merge` object. Family steps and per-PR records carry the
 same object, including a planning refusal that creates no family. A failed
 fresh landing preparation retains its return in the `PREPARE_DIVERGED`
 alert.
+
+Daemon ticks retain `repair_merges`, including each restack replay's exact
+ancestor and received pair or failed read. The same entries bind a produced
+commit to its observed tree. Existing repair, restack, re-land, and admission
+check results are retained beside them in the original tick receipt.
 
 The existing provider counters still record consultations, provider returns,
 Git comparisons, and unavailable reads. This lets a deployment compare its

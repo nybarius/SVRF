@@ -337,8 +337,8 @@ class AdmissionAttempt:
             _CURRENT.reset(token)
 
 
-def native_heads(state_dir: Path, rows: list[dict], history=()) -> dict[int, str]:
-    """Recover observed head requirements from the original admission records."""
+def native_heads(state_dir: Path, rows: list[dict], history=(), *, receipts: Path | None = None) -> dict[int, str]:
+    """Recover requirements from original admission and repair occurrences."""
     wanted = {int(row["number"]): row.get("headRefOid") for row in rows}
     found = {}
 
@@ -358,6 +358,39 @@ def native_heads(state_dir: Path, rows: list[dict], history=()) -> dict[int, str
                 and merge.get("base") == attempt.get("base")
                 and merge.get("status") in ("CLEAN", "CONFLICT")):
             found[number] = head
+        failure = attempt.get("read_failure") or {}
+        if not isinstance(failure, dict):
+            raise ValueError("FAILURE_SHAPE")
+        basis = failure.get("read_basis") or {}
+        if not isinstance(basis, dict):
+            raise ValueError("READ_BASIS_SHAPE")
+        failed_merge = basis.get("merge") or {}
+        if not isinstance(failed_merge, dict):
+            raise ValueError("MERGE_SHAPE")
+        if (failure.get("type") == "ReadFailed" and basis.get("head") == head
+                and basis.get("base") == attempt.get("base")
+                and failed_merge.get("head") == head and failed_merge.get("base") == attempt.get("base")
+                and failed_merge.get("status") in ("CLEAN", "CONFLICT", "UNOBSERVED")):
+            found[number] = head
+
+    def receive_repair(value):
+        if not isinstance(value, dict):
+            raise ValueError("REPAIR_SHAPE")
+        number = value.get("number")
+        if number not in wanted or not value.get("native_tree_required"):
+            return
+        merge = value.get("merge") or {}
+        if not isinstance(merge, dict):
+            raise ValueError("MERGE_SHAPE")
+        if (merge.get("head") != value.get("head") or merge.get("base") != value.get("base")
+                or merge.get("status") not in ("CLEAN", "CONFLICT", "UNOBSERVED")):
+            return
+        head = wanted[number]
+        same_input = isinstance(head, str) and head and head == value.get("head")
+        same_output = (isinstance(head, str) and head and head == value.get("output_commit")
+                       and merge.get("status") == "CLEAN" and value.get("output_tree") == merge.get("tree"))
+        if same_input or same_output:
+            found[number] = head
 
     try:
         for value in history:
@@ -366,11 +399,27 @@ def native_heads(state_dir: Path, rows: list[dict], history=()) -> dict[int, str
         try:
             paths = list(directory.iterdir())
         except FileNotFoundError:
-            return found
+            paths = []
         for path in paths:
             if path.suffix != ".json":
                 continue
             receive(json.loads(path.read_text(encoding="utf-8")))
+        if receipts is not None:
+            try:
+                paths = list(Path(receipts).iterdir())
+            except FileNotFoundError:
+                paths = []
+            for path in paths:
+                if not path.name.startswith("tick-") or path.suffix != ".json":
+                    continue
+                value = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(value, dict) or value.get("schema_version") != "svrf.tick/1":
+                    raise ValueError("TICK_SHAPE")
+                repairs = value.get("repair_merges", [])
+                if not isinstance(repairs, list):
+                    raise ValueError("REPAIRS_SHAPE")
+                for repair in repairs:
+                    receive_repair(repair)
     except (OSError, UnicodeError, TypeError, ValueError) as error:
         raise ReadFailed("NATIVE_ADMISSION_HISTORY_UNOBSERVED:" + type(error).__name__) from error
     return found

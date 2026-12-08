@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from svrf.errors import RateLimited, ReadFailed  # noqa: E402
-from svrf.git import Reland, Step  # noqa: E402
+from svrf.git import RealGit, Reland, Step  # noqa: E402
 
 UNION = "index.txt"
 
@@ -70,7 +70,9 @@ class FakeRepo:
     def is_ancestor(self, a, b):
         return self.lanes(a) <= self.lanes(b)
 
-    def pairs(self, rows, base):
+    def pairs(self, rows, base, *, tree_provider=None):
+        if tree_provider is not None:
+            return RealGit.pairs(self, rows, base, tree_provider=tree_provider)
         numbers = [r["number"] for r in rows]
         conflicts = []
         for i, a in enumerate(numbers):
@@ -95,6 +97,21 @@ class FakeRepo:
             return Step("CLEAN", commit=acc, tree=self.tree(acc))
         sha = self._new(acc_lanes | head_lanes, (head, acc))
         return Step("CLEAN", commit=sha, tree=self.tree(sha))
+
+    def observed_step(self, acc, head, tree, message=""):
+        """Commit the supplied fixture tree; do not acquire another merge decision."""
+        try:
+            if not tree.startswith("T"):
+                raise ValueError("not a fixture tree")
+            lanes = frozenset(int(value) for value in tree[1:].split(","))
+        except (AttributeError, ValueError):
+            return Step("FAILED", reason="PROVIDER_TREE_UNOBSERVED")
+        if self.is_ancestor(acc, head) and self.tree(head) == tree:
+            return Step("CLEAN", commit=head, tree=tree)
+        if self.is_ancestor(head, acc) and self.tree(acc) == tree:
+            return Step("CLEAN", commit=acc, tree=tree)
+        commit = self._new(lanes, (head, acc))
+        return Step("CLEAN", commit=commit, tree=self.tree(commit))
 
     def push_branch(self, commit, branch):
         if branch in self.push_refusals:
