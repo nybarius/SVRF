@@ -73,6 +73,38 @@ class MetonDecision(unittest.TestCase):
         raw = Path(self.seen[0]['receipt']['path']).read_bytes()
         self.assertEqual(hashlib.sha256(raw).hexdigest(), self.seen[0]['receipt']['sha256'])
 
+    def test_a_later_family_is_decided_on_the_rules_fields_of_the_round_receipt(self):
+        """The installed rule reads gates[gate_index], prs."<pr>".head_sha and each merge's number.
+        Lowered whole, a round receipt passes the native reader's cut after a few gates
+        (12-08: F6 and F7 green, refused PROJECT_CONSTRUCTION_UNRECEIVED:LOWERING_BUDGET at
+        24773 and 27667 receipt bytes). The decision reads those fields' values at their
+        array positions, and names the whole retained receipt by its digest."""
+        sizes = []
+
+        def receive(source):
+            raw = Path(source['receipt']['path']).read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), source['receipt']['sha256'])
+            seen = json.loads(raw)
+            whole_raw = Path(seen['projection_of']['path']).read_bytes()
+            self.assertEqual(hashlib.sha256(whole_raw).hexdigest(), seen['projection_of']['sha256'])
+            whole = json.loads(whole_raw)
+            index, pr = source['gate_index'], str(source['pr'])
+            self.assertEqual(set(seen), {'gates', 'prs', 'merges', 'projection_of'})
+            self.assertEqual(seen['gates'][index], whole['gates'][index])
+            self.assertEqual(seen['gates'][index], source['gate'])
+            self.assertEqual([gate for i, gate in enumerate(seen['gates']) if i != index],
+                             [None] * (len(whole['gates']) - 1))
+            self.assertEqual(seen['prs'], {pr: {'head_sha': whole['prs'][pr]['head_sha']}})
+            self.assertEqual(seen['merges'], [{'number': m['number']} for m in whole.get('merges') or []])
+            sizes.append((len(raw), len(whole_raw)))
+            return self.received(source)
+
+        receipt = self.run_with(receive, (11, 12))
+        self.assertEqual(self.gh.merged, [11, 12], receipt.get('retry_later'))
+        self.assertEqual(len(sizes), 2)
+        # The second family's merge is read, and its source does not carry the first family's gate.
+        self.assertLess(sizes[1][0], sizes[1][1])
+
     def test_moved_input_cannot_carry_the_old_action(self):
         def stale(source):
             result = self.received(source)

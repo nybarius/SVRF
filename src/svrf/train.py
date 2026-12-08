@@ -225,6 +225,36 @@ class Train:
             raise OSError("RECEIPT_OBSERVATION_CHANGED")
         return observed
 
+    def _decision_receipt(self, saved: dict, whole: Path, raw: bytes, number: int, index: int):
+        """The round receipt on the installed landing rule's consumed fields.
+
+        The rule reads gates[gate_index], prs."<pr>".head_sha and each merge's
+        number. The whole round receipt grows with its families, and lowered as
+        one literal it passed the native reader's cut after a few gates: every
+        later green family of the round read LOWERING_BUDGET. These fields keep
+        their values and array positions; unread gates are null, and the whole
+        retained receipt is named by its path and digest.
+        """
+        row = saved["prs"].get(str(number))
+        projection = {
+            "gates": [gate if position == index else None for position, gate in enumerate(saved["gates"])],
+            "prs": {} if row is None else {str(number): {k: row[k] for k in ("head_sha",) if k in row}},
+            "merges": [{k: merge[k] for k in ("number",) if k in merge} if isinstance(merge, dict) else merge
+                       for merge in saved.get("merges") or []],
+            "projection_of": {"path": str(whole), "sha256": hashlib.sha256(raw).hexdigest()},
+        }
+        data = json.dumps(projection, sort_keys=True, separators=(",", ":")).encode()
+        observed = (self.path.parent / "observations" / hashlib.sha256(data).hexdigest()
+                    / ("decision-" + self.path.name))
+        observed.parent.mkdir(parents=True, exist_ok=True)
+        if not observed.exists():
+            staged = observed.with_name(observed.name + ".tmp")
+            staged.write_bytes(data)
+            os.replace(staged, observed)
+        if observed.read_bytes() != data:
+            raise OSError("RECEIPT_OBSERVATION_CHANGED")
+        return observed, data
+
     def _retained_landing_revision_refusal(self, result, source):
         """Validate a configured receiver's explicit refusal and retained bytes.
 
@@ -276,15 +306,18 @@ class Train:
         if receiver is None:
             return None
         try:
-            raw = self.path.read_bytes()
-            path = self._retain_receipt(raw)
+            # A concurrent family's save replaces the receipt; read and retain one save.
+            with self.lock:
+                raw = self.path.read_bytes()
+                whole = self._retain_receipt(raw)
             saved = json.loads(raw)
             gate = saved["gates"][family["gate"]]
+            path, projected = self._decision_receipt(saved, whole, raw, number, family["gate"])
             source = {"pr": number, "head": self.rows[number]["head_sha"], "base": current,
                       "prepared": prepared.commit, "tree": prepared.tree,
                       "family": family["id"], "family_tree": family["tree"],
                       "gate_index": family["gate"], "gate": gate,
-                      "receipt": {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}}
+                      "receipt": {"path": str(path), "sha256": hashlib.sha256(projected).hexdigest()}}
             if (gate != self.receipt["gates"][family["gate"]]
                     or gate.get("green") is not True or gate.get("read_failure")):
                 raise ReadFailed("METON_GATE_SOURCE_CHANGED")
