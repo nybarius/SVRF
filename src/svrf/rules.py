@@ -118,7 +118,8 @@ def choose_families(numbers: list[int], conflicts: list[dict], unreadable: list[
     edges: list[tuple[int, int]] = []
     paths: dict[frozenset, set[str]] = {}
     for pair in conflicts:
-        real = [p for p in pair.get("paths", []) if not is_union(p)]
+        real = (list(pair.get("paths", [])) if (pair.get("merge") or {}).get("status") == "CONFLICT"
+                else [p for p in pair.get("paths", []) if not is_union(p)])
         if real or not pair.get("paths"):
             edges.append((pair["a"], pair["b"]))
             paths[frozenset((pair["a"], pair["b"]))] = set(real)
@@ -232,6 +233,8 @@ def admission_decision(value: dict, is_union: Callable[[str], bool] = lambda p: 
     if verdict == "LANDED":
         return "ALREADY_MERGED", None
     if verdict == "HELD":
+        if (value.get("merge") or {}).get("status") == "CONFLICT":
+            return "HOLD", None
         residuals = list(value.get("residuals") or [])
         cls = repair_class(residuals, is_union)
         if cls:

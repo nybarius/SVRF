@@ -44,13 +44,16 @@ def build(config: Config, *, github=None, dry_run: bool = False, clock=None, sle
                        env=config.gate.env)
     kind = kind_of(config)
     prefixes = tuple(config.history.refactor_prefixes)
+    provider = (TreeCommand(config.merge.tree_command, config.clone,
+                            timeout=config.merge.tree_timeout_seconds)
+                if config.merge.tree_command else None)
     # A dedicated worktree pool (never the gate's own `config.worktrees` slots) so a
     # concurrent admission read and a concurrent gate can never fight over the same
     # slot directory.
     admission = Admission(git, order=config.history.order, kind=kind, refactor_prefixes=prefixes,
                           command=config.admission_command, pool=Path(config.worktrees) / "admission",
                           slots=config.admission_slots or config.train.jobs,
-                          timeout=config.admission_timeout_minutes * 60)
+                          timeout=config.admission_timeout_minutes * 60, tree_provider=provider)
     memory = MemoryGuard(need_gb=config.gate.memory_gb, reserve_gb=config.gate.memory_reserve_gb) \
         if config.gate.memory_gb else None
     extra = {}
@@ -64,9 +67,8 @@ def build(config: Config, *, github=None, dry_run: bool = False, clock=None, sle
                      "max_rounds": config.train.max_rounds, "comment": config.train.comment,
                      "pr_comments": config.ui.pr_comments, "status_checks": config.ui.status_checks,
                      "dashboard_url": config.ui.dashboard_url}
-    if config.merge.tree_command:
-        train_options["tree_provider"] = TreeCommand(config.merge.tree_command, config.clone,
-                                                     timeout=config.merge.tree_timeout_seconds)
+    if provider is not None:
+        train_options["tree_provider"] = provider
     if config.demand_driver:
         try:
             module, factory = config.demand_driver.split(":", 1)

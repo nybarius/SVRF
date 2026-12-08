@@ -451,13 +451,55 @@ class Train:
         required_record = {"native_tree_required": True} if required else {}
         if required and self.tree_provider is None:
             return Step("FAILED", reason="NATIVE_MERGE_TREE_UNOBSERVED:PROVIDER_NOT_CONFIGURED"), required_record
+        legacy = None
+        observe = getattr(self.tree_provider, "observe", None)
+        if callable(observe):
+            try:
+                prepared = None
+                if required:
+                    if self.git.is_ancestor(acc, head):
+                        prepared = head
+                    elif self.git.is_ancestor(head, acc):
+                        prepared = acc
+                merge = observe(head, acc, required=required, prepared_commit=prepared)
+            except Exception as error:
+                merge = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                         "base": acc, "head": head,
+                         "read_failure": "PROVIDER_FAILED:" + type(error).__name__}
+            if required and merge["status"] == "LEGACY":
+                merge = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                         "base": acc, "head": head, "provider_return": merge,
+                         "read_failure": "PROVIDER_OBSERVATION_REQUIRED"}
+            if merge["status"] == "LEGACY":
+                legacy = (merge["tree"], None)
+            else:
+                record = {"native_tree_required": True, "merge": merge}
+                if merge["status"] == "CLEAN":
+                    step = self.git.observed_step(acc, head, merge["tree"], message)
+                elif merge["status"] == "CONFLICT":
+                    step = Step("CONFLICT", conflicts=merge["conflicts"])
+                else:
+                    step = Step("FAILED", reason="NATIVE_MERGE_TREE_UNOBSERVED:" + merge["read_failure"])
+                record["tree_source"] = "unobserved" if step.status == "FAILED" else "provider"
+                if step.status == "FAILED":
+                    record["tree_provider"] = step.reason
+                with self.lock:
+                    counts = self.receipt["tree_provider"]
+                    counts["consulted"] += 1
+                    source = record["tree_source"]
+                    counts[source] = counts.get(source, 0) + 1
+                    if step.status == "FAILED":
+                        key = reason_class(step.reason)
+                        counts["reasons"][key] = counts["reasons"].get(key, 0) + 1
+                return step, record
         step = self.git.union_step(acc, head, message)
         if step.status != "CLEAN" or (not required and
                 (self.tree_provider is None or step.commit in (acc, head))):
             return step, required_record
         try:
-            proposed, reason = self.tree_provider.propose(head, acc, **(
-                {"required": True, "prepared_commit": step.commit} if required else {}))
+            proposed, reason = (legacy if legacy is not None and not required else
+                self.tree_provider.propose(head, acc, **(
+                    {"required": True, "prepared_commit": step.commit} if required else {})))
         except Exception as error:
             proposed, reason = None, f"PROVIDER_FAILED:{type(error).__name__}"
         if reason is None and proposed != step.tree:
@@ -499,6 +541,9 @@ class Train:
                 row["native_tree_head"] = head
                 with self.lock:
                     self.receipt["prs"].setdefault(str(n), dict(row))["native_tree_head"] = head
+                    if "merge" in record:
+                        row["merge"] = record["merge"]
+                        self.receipt["prs"][str(n)]["merge"] = record["merge"]
             if step.status == "CONFLICT":
                 self.hold(n, "CONFLICT", paths=step.conflicts)
             elif step.status != "CLEAN":
@@ -687,7 +732,8 @@ class Train:
                                                    native_required=planned.get("native_tree_required", False))
                 if prepared.status != "CLEAN" or prepared.tree != planned["tree"]:
                     self.alert("PREPARE_DIVERGED", family=family["id"], number=n, status=prepared.status,
-                               planned=planned["tree"], prepared=prepared.tree)
+                               planned=planned["tree"], prepared=prepared.tree,
+                               **({"merge": record["merge"]} if "merge" in record else {}))
                     self._stop_family(family, index, "REQUEUED")
                     return False, rest
                 # One fresh decision acquisition may continue this same checked
@@ -901,7 +947,7 @@ class Train:
 
     def _receive_native_requirements(self, numbers: list[int]) -> None:
         """Retain exact-head enrollment through a new owner using its existing receipts."""
-        if not os.environ.get("METON_MERGE_PROJECT") or not numbers:
+        if not numbers:
             return
         try:
             for path in self.receipts_dir.glob("train-*.json"):
@@ -918,8 +964,12 @@ class Train:
                     if not isinstance(prior, dict):
                         raise ValueError("PR_SHAPE")
                     head = self.rows[n]["head_sha"]
-                    if head and prior.get("head_sha") == head and prior.get("native_tree_head") == head:
+                    observed = (prior.get("merge") or {}).get("head") == head
+                    if (head and prior.get("head_sha") == head and prior.get("native_tree_head") == head
+                            and (observed or os.environ.get("METON_MERGE_PROJECT"))):
                         self.rows[n]["native_tree_head"] = head
+                        if observed:
+                            self.rows[n]["merge"] = prior["merge"]
         except (OSError, UnicodeError, ValueError) as error:
             raise ReadFailed("NATIVE_MERGE_HISTORY_UNOBSERVED:" + type(error).__name__) from error
 
@@ -940,8 +990,13 @@ class Train:
             self.rows[n] = {"number": n, "head_sha": head,
                             "head_ref": r.get("headRefName") or r.get("head_ref"),
                             "draft": bool(r.get("isDraft")), "title": r.get("title", "")}
-            if os.environ.get("METON_MERGE_PROJECT") and head and previous.get("native_tree_head") == head:
+            if head and (r.get("native_tree_head") == head or
+                    (previous.get("native_tree_head") == head and
+                     (os.environ.get("METON_MERGE_PROJECT") or (previous.get("merge") or {}).get("head") == head))):
                 self.rows[n]["native_tree_head"] = head
+                original = r if (r.get("merge") or {}).get("head") == head else previous
+                if (original.get("merge") or {}).get("head") == head:
+                    self.rows[n]["merge"] = original["merge"]
             present.append(n)
         self._receive_native_requirements(present)
         with self.lock:
@@ -1044,7 +1099,12 @@ class Train:
             queue = self.snapshot(list(numbers), rows)
             try:
                 base = self.git.main_sha()
-                pairs = self.git.pairs([{"number": n, "head_sha": self.rows[n]["head_sha"]} for n in queue], base)
+                pairs = self.git.pairs([
+                    {"number": n, "head_sha": self.rows[n]["head_sha"],
+                     **({"native_tree_head": self.rows[n]["native_tree_head"]}
+                        if "native_tree_head" in self.rows[n] else {})} for n in queue], base,
+                    **({"tree_provider": self.tree_provider}
+                       if callable(getattr(self.tree_provider, "observe", None)) else {}))
             except ReadFailed as failure:
                 self.alert("PAIRS_UNREAD", reason=failure.reason)
                 pairs = {"read": 0, "conflicts": [], "unreadable": []}

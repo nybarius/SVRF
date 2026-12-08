@@ -337,6 +337,45 @@ class AdmissionAttempt:
             _CURRENT.reset(token)
 
 
+def native_heads(state_dir: Path, rows: list[dict], history=()) -> dict[int, str]:
+    """Recover observed head requirements from the original admission records."""
+    wanted = {int(row["number"]): row.get("headRefOid") for row in rows}
+    found = {}
+
+    def receive(attempt):
+        if not isinstance(attempt, dict) or attempt.get("schema_version") != "svrf.admission-attempt/1":
+            raise ValueError("ATTEMPT_SHAPE")
+        number, head = attempt.get("pr"), attempt.get("head")
+        if not isinstance(head, str) or not head or number not in wanted or wanted[number] != head:
+            return
+        value = attempt.get("result") or {}
+        if not isinstance(value, dict):
+            raise ValueError("RESULT_SHAPE")
+        merge = value.get("merge") or {}
+        if not isinstance(merge, dict):
+            raise ValueError("MERGE_SHAPE")
+        if (value.get("native_tree_head") == head and merge.get("head") == head
+                and merge.get("base") == attempt.get("base")
+                and merge.get("status") in ("CLEAN", "CONFLICT")):
+            found[number] = head
+
+    try:
+        for value in history:
+            receive(value)
+        directory = Path(state_dir) / "admission-attempts"
+        try:
+            paths = list(directory.iterdir())
+        except FileNotFoundError:
+            return found
+        for path in paths:
+            if path.suffix != ".json":
+                continue
+            receive(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, UnicodeError, TypeError, ValueError) as error:
+        raise ReadFailed("NATIVE_ADMISSION_HISTORY_UNOBSERVED:" + type(error).__name__) from error
+    return found
+
+
 def command_environment() -> dict:
     attempt = _CURRENT.get()
     return {"SVRF_ADMISSION_PROGRESS_FILE": str(attempt.progress_file)} if attempt and attempt.persist else {}

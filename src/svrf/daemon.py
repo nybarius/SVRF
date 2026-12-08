@@ -47,7 +47,7 @@ from typing import Callable
 
 from . import rules
 from .admission import Admission
-from .admission_attempt import AdmissionAttempt
+from .admission_attempt import AdmissionAttempt, native_heads
 from .admission_retry import failure_retry_key, retain_failure, source_identity
 from .train_events import project_receipt
 from .errors import RateLimited, ReadFailed
@@ -354,6 +354,8 @@ class Daemon:
         # Only the built-in Admission takes the PR number (SVRF_PR); other callables keep (head, base).
         extra = (row["number"],) if isinstance(self.admission, Admission) and row.get("number") is not None else ()
         options = {"cancelled": cancelled} if cancelled is not None else {}
+        if isinstance(self.admission, Admission) and head and row.get("native_tree_head") == head:
+            options["native_required"] = True
         def before_admission():
             if cancelled is not None and cancelled.is_set():
                 raise ReadFailed("ADMISSION_CANCELLED")
@@ -398,6 +400,15 @@ class Daemon:
             self.save(state, summary)
             return None
         by_number = {int(r["number"]): r for r in rows}
+        if isinstance(self.admission, Admission):
+            try:
+                retained = native_heads(self.state_dir, rows, (state.get("admission_history") or {}).values())
+            except ReadFailed as failure:
+                summary.update(tick="RETRY", reason=failure.reason)
+                self.save(state, summary)
+                return None
+            for number, head in retained.items():
+                by_number[number]["native_tree_head"] = head
         # Unlike round_rows, priority eligibility must forget heads absent from this snapshot.
         self._priority_heads = {number: row.get("headRefOid") for number, row in by_number.items()}
         self._cancel_obsolete_admissions(by_number)
@@ -604,7 +615,8 @@ class Daemon:
             return None
         merge = {} if refresh else basis.get("merge") or {}
         try:
-            prepared = (self.admission._prepare(head, base, merge_read=merge) if refresh
+            prepared = (self.admission._prepare(head, base, merge_read=merge,
+                        native_required=(basis.get("merge") or {}).get("head") == head) if refresh
                         else basis.get("prepared") or {})
         except ReadFailed:
             return None
@@ -817,6 +829,9 @@ class Daemon:
                 decision, cls = rules.admission_decision(value, self.is_union, reland=self.reland_enabled)
                 residuals = list(value.get("residuals") or [])
                 if decision == "ADMIT":
+                    if value.get("native_tree_head") == row.get("headRefOid"):
+                        row["native_tree_head"] = value["native_tree_head"]
+                        row["merge"] = value["merge"]
                     admitted.append(n)
                     batch.append(n)
                 elif summary["stopped"] or self._stop_requested:
@@ -1027,6 +1042,13 @@ class Daemon:
         The base is read once per round and fetched only when it moved since the hold."""
         if not held or held.get("head") != row.get("headRefOid"):
             return None
+        if held.get("reason") in ("ADMISSION_HELD", "RELAND_ADMISSION_HELD"):
+            source = source_identity(self.admission, int(row["number"]), row.get("headRefOid"),
+                                     held.get("base_sha"), {"row": row})
+            current = self._admission_binding(source)
+            if current != self._admission_binding(held.get("admission_source") or {}):
+                return (f"{held.get('watch_digest')}:admission-source:"
+                        f"{current['command_fingerprint']}:{current['environment_fingerprint']}")
         if (isinstance(held.get("native_conflict_base"), str)
                 and held["native_conflict_base"] == held.get("base_sha")):
             # A native conflict is bound to the complete base commit. Path or
@@ -1044,12 +1066,6 @@ class Daemon:
             # environment too. Reuse the attempt owner's identities, not a new
             # scheduler or a reset of the retained failed occurrence. A legacy
             # hold without that basis has an unobserved read and is checked once.
-            source = source_identity(
-                self.admission, int(row["number"]), row.get("headRefOid"), held.get("base_sha"))
-            current = self._admission_binding(source)
-            if current != self._admission_binding(held.get("admission_source") or {}):
-                return (f"{held.get('watch_digest')}:admission-source:"
-                        f"{current['command_fingerprint']}:{current['environment_fingerprint']}")
             if isinstance(self.admission, Admission) and "admission_read_basis" not in held:
                 # Old holds did not retain the native composition, including
                 # subclasses whose unchanged __call__ delegates to Admission.

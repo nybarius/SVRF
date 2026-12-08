@@ -170,23 +170,62 @@ class RealGit:
             return {"status": "CONFLICT", "tree": None, "conflicts": sorted(set(lines))}
         return {"status": "FAILED", "tree": None, "conflicts": [], "reason": f"MERGE_TREE_FAILED:{done.returncode}"}
 
-    def pairs(self, rows: list[dict], base: str) -> dict:
+    def pairs(self, rows: list[dict], base: str, *, tree_provider=None) -> dict:
         """Which two heads conflict, read off git's merge of every unordered pair of heads
         not already in `base`. No gate runs."""
         live = [r for r in rows if not self.is_ancestor(r["head_sha"], base)]
         live.sort(key=lambda r: r["number"])
-        read, conflicts, unreadable = 0, [], []
+        read, conflicts, unreadable, observations = 0, [], [], []
         for i, left in enumerate(live):
             for right in live[i + 1:]:
                 read += 1
-                merge = self.merge_preview(left["head_sha"], right["head_sha"])
+                merge = None
+                required = any(row.get("native_tree_head") == row["head_sha"] for row in (left, right))
+                if tree_provider is not None:
+                    try:
+                        merge = tree_provider.observe(right["head_sha"], left["head_sha"], required=required)
+                    except Exception as error:
+                        merge = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                                 "base": left["head_sha"], "head": right["head_sha"],
+                                 "read_failure": "PROVIDER_FAILED:" + type(error).__name__}
+                    if merge["status"] == "LEGACY":
+                        merge = ({"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                                  "base": left["head_sha"], "head": right["head_sha"],
+                                  "provider_return": merge, "read_failure": "PROVIDER_OBSERVATION_REQUIRED"}
+                                 if required else None)
+                elif required:
+                    merge = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                             "base": left["head_sha"], "head": right["head_sha"],
+                             "read_failure": "PROVIDER_NOT_CONFIGURED"}
+                observed = {"merge": merge} if merge is not None else {}
+                if observed:
+                    observations.append({"a": left["number"], "b": right["number"], **observed})
+                else:
+                    merge = self.merge_preview(left["head_sha"], right["head_sha"])
                 if merge["status"] == "CONFLICT":
-                    conflicts.append({"a": left["number"], "b": right["number"], "paths": merge["conflicts"]})
+                    conflicts.append({"a": left["number"], "b": right["number"],
+                                      "paths": merge["conflicts"], **observed})
                 elif merge["status"] != "CLEAN":
-                    unreadable.append({"a": left["number"], "b": right["number"], "reason": merge["reason"]})
-        return {"read": read, "conflicts": conflicts, "unreadable": unreadable}
+                    unreadable.append({"a": left["number"], "b": right["number"],
+                                       "reason": merge.get("read_failure") or merge.get("reason"), **observed})
+        return {"read": read, "conflicts": conflicts, "unreadable": unreadable,
+                **({"observations": observations} if observations else {})}
 
     # ---- the union step
+
+    def observed_step(self, acc: str, head: str, tree: str, message: str) -> Step:
+        """Commit the command's observed tree without re-running the text merger."""
+        try:
+            if self._out("cat-file", "-t", tree) != "tree":
+                raise ReadFailed("PROVIDER_TREE_UNOBSERVED")
+            if self.is_ancestor(acc, head) and self.tree(head) == tree:
+                return Step("CLEAN", commit=head, tree=tree)
+            if self.is_ancestor(head, acc) and self.tree(acc) == tree:
+                return Step("CLEAN", commit=acc, tree=tree)
+            commit = self._out("commit-tree", tree, "-p", head, "-p", acc, "-m", message)
+            return Step("CLEAN", commit=commit, tree=tree)
+        except ReadFailed as failure:
+            return Step("FAILED", reason=failure.reason)
 
     def union_step(self, acc: str, head: str, message: str, union: Callable[[str], bool] | None = None) -> Step:
         """Merge `acc` (the base branch, or the fold so far) into the pull request `head`:

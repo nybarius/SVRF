@@ -1,12 +1,10 @@
-"""An optional tree provider for the family merges (`[merge] tree_command`).
+"""The configured merge provider for admission, pair reads, and family folds.
 
-The command is an alternative merge engine. For each merge step the train builds (a pull
-request's head merged with the base or the fold so far), it is run in the train's clone
-with the step's sides and merge bases in its environment, and prints the tree it would
-produce. The train always computes git's own merge tree as well and uses the proposed
-tree only when it is the identical tree; this module only runs the command and reads its
-answer. Failures return a reason; the train's original consumer decides whether
-the provider is optional or required for this head.
+A source-bound JSON return supplies CLEAN with an existing tree, CONFLICT with its
+original pair, or UNOBSERVED with its original failed read. Those returns precede
+text merging. The older plain tree-id protocol remains available for comparison
+against Git's own tree. This module runs and receives the existing command; it does
+not merge files. Every invocation retains the original command-process owner.
 
     SVRF_MERGE_OURS     the pull request's head (git's "ours")
     SVRF_MERGE_THEIRS   the base, or the fold so far (git's "theirs")
@@ -19,13 +17,15 @@ the provider is optional or required for this head.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-from .admission import _stop_command
+from .admission import _stop_command, _unique
 from .redact import redact
 
 TREE_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -49,15 +49,13 @@ class TreeCommand:
             return None
         return done.stdout.split()
 
-    def propose(self, ours: str, theirs: str, *, required: bool = False,
-                prepared_commit: str | None = None) -> tuple[str | None, str | None]:
-        """(tree, None) when the command printed a tree id, else (None, reason).
-
-        A required call carries that fact to the receiver even if its address moves.
-        """
+    def _invoke(self, ours: str, theirs: str, *, required: bool = False,
+                prepared_commit: str | None = None, cancelled=None) -> tuple[int | None, str, str, str | None]:
+        if cancelled is not None and cancelled.is_set():
+            return None, "", "", "ADMISSION_CANCELLED"
         bases = self._merge_bases(ours, theirs)
         if bases is None:
-            return None, "MERGE_BASES_UNREAD"
+            return None, "", "", "MERGE_BASES_UNREAD"
         env = {**os.environ, "SVRF_MERGE_OURS": ours, "SVRF_MERGE_THEIRS": theirs,
                "SVRF_MERGE_BASES": " ".join(bases), "SVRF_CLONE": str(self.root)}
         # Enrollment was already observed by the consumer. A disappearing address
@@ -79,19 +77,99 @@ class TreeCommand:
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                     start_new_session=True)
         except OSError as error:
-            return None, f"PROVIDER_UNAVAILABLE:{type(error).__name__}"
+            return None, "", "", f"PROVIDER_UNAVAILABLE:{type(error).__name__}"
         try:
-            stdout, stderr = proc.communicate(timeout=self.timeout)
-        except subprocess.TimeoutExpired:
-            _stop_command(proc)
-            return None, "PROVIDER_TIMEOUT"
+            deadline = time.monotonic() + self.timeout
+            while True:
+                if cancelled is not None and cancelled.is_set():
+                    _stop_command(proc)
+                    return None, "", "", "ADMISSION_CANCELLED"
+                remaining = max(0, deadline - time.monotonic())
+                try:
+                    stdout, stderr = proc.communicate(
+                        timeout=min(remaining, 0.25) if cancelled is not None else remaining)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() < deadline:
+                        continue
+                    _stop_command(proc)
+                    return None, "", "", "PROVIDER_TIMEOUT"
         except BaseException:
             _stop_command(proc)
             raise
-        if proc.returncode != 0:
-            tail = [line.strip() for line in redact(stderr, env).splitlines() if line.strip()]
-            return None, f"PROVIDER_EXIT:{proc.returncode}" + (f":{tail[-1][:160]}" if tail else "")
+        return proc.returncode, stdout, redact(stderr, env), None
+
+    def propose(self, ours: str, theirs: str, *, required: bool = False,
+                prepared_commit: str | None = None) -> tuple[str | None, str | None]:
+        """The original optional tree-id protocol and comparison path."""
+        code, stdout, stderr, reason = self._invoke(
+            ours, theirs, required=required, prepared_commit=prepared_commit)
+        if reason:
+            return None, reason
+        if code != 0:
+            tail = [line.strip() for line in stderr.splitlines() if line.strip()]
+            return None, f"PROVIDER_EXIT:{code}" + (f":{tail[-1][:160]}" if tail else "")
         lines = [line.strip() for line in stdout.splitlines() if line.strip()]
         if not lines or not TREE_ID.fullmatch(lines[0]):
             return None, "PROVIDER_OUTPUT_INVALID"
         return lines[0], None
+
+    def observe(self, ours: str, theirs: str, *, required: bool = False,
+                prepared_commit: str | None = None, cancelled=None) -> dict:
+        """Receive one source-bound merge result from the configured command.
+
+        Full JSON returns carry their original conflict pair or unavailable read.
+        A plain tree id identifies the older comparison protocol explicitly.
+        """
+        code, stdout, stderr, reason = self._invoke(
+            ours, theirs, required=required, prepared_commit=prepared_commit, cancelled=cancelled)
+        return self._receive(ours, theirs, code, stdout, stderr, reason)
+
+    def _receive(self, ours: str, theirs: str, code: int | None, stdout: str,
+                 stderr: str, reason: str | None = None) -> dict:
+        """Check the returned source and existing tree, retaining the complete result."""
+
+        def unavailable(failure, value=None):
+            return {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                    "head": ours, "base": theirs, "ancestor_override": None,
+                    "read_failure": failure,
+                    "provider_return": value if value is not None else {
+                        "exit": code, "stdout": stdout, "stderr": stderr}}
+
+        if reason:
+            return unavailable(reason)
+        text = stdout.strip() or stderr.strip()
+        lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+        if code == 0 and lines and TREE_ID.fullmatch(lines[0]):
+            return {"status": "LEGACY", "tree": lines[0], "conflicts": []}
+        try:
+            value = json.loads(text, object_pairs_hook=_unique)
+        except (ValueError, TypeError, RecursionError):
+            return unavailable(f"PROVIDER_OUTPUT_UNOBSERVED:{code}")
+        if (not isinstance(value, dict) or value.get("base") != theirs
+                or value.get("head") != ours or value.get("ancestor_override") is not None
+                or ("lane_order" in value and value["lane_order"] != [ours, theirs])):
+            return unavailable("PROVIDER_OCCURRENCE_UNOBSERVED", value)
+        status = value.get("status")
+        if status not in ("CLEAN", "CONFLICT", "UNOBSERVED"):
+            return unavailable("PROVIDER_STATUS_UNOBSERVED", value)
+        if code != {"CLEAN": 0, "CONFLICT": 1, "UNOBSERVED": 126}[status]:
+            return unavailable("PROVIDER_EXIT_DISAGREES", value)
+        paths = value.get("conflicts")
+        if (not isinstance(paths, list) or any(not isinstance(path, str) or not path for path in paths)
+                or bool(paths) != (status == "CONFLICT")):
+            return unavailable("PROVIDER_CONFLICTS_UNOBSERVED", value)
+        if status == "CLEAN":
+            tree = value.get("tree")
+            if not isinstance(tree, str) or not TREE_ID.fullmatch(tree):
+                return unavailable("PROVIDER_TREE_UNOBSERVED", value)
+            read = subprocess.run(["git", "-C", str(self.root), "cat-file", "-t", tree],
+                                  capture_output=True, text=True)
+            if read.returncode or read.stdout.strip() != "tree":
+                return unavailable("PROVIDER_TREE_UNOBSERVED", value)
+        elif value.get("tree") is not None:
+            return unavailable("PROVIDER_TREE_DISAGREES", value)
+        if status == "UNOBSERVED" and (not isinstance(value.get("read_failure"), str)
+                                        or not value["read_failure"]):
+            return unavailable("PROVIDER_REASON_UNOBSERVED", value)
+        return value
