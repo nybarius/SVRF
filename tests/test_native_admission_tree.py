@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -377,6 +378,38 @@ class ReceiptBoundary(unittest.TestCase):
         changed = {"number": 1, "headRefOid": self.base}
         self.assertEqual(native_heads(state, [changed]), {})
 
+    def test_original_attempt_publication_retains_native_observation_and_restart(self):
+        os.environ.pop("METON_MERGE_PROJECT", None)
+        self.repo.merge_preview = self.no_text
+        for status in ("CLEAN", "CONFLICT", "UNOBSERVED"):
+            with self.subTest(status=status):
+                state = self.root / ("publication-" + status)
+                admission = Admission(self.repo, tree_provider=self.supplied(status))
+                attempt = AdmissionAttempt(state, 1, self.head, self.base, publish=self.repo.publish_attempt)
+
+                def read():
+                    try:
+                        return admission(self.head, self.base), None, 0.0
+                    except ReadFailed as error:
+                        return None, error, 0.0
+
+                value, failure, _ = attempt.run(read)
+                retained = json.loads(attempt.path.read_text())
+                publication = retained["publication"]
+                published = json.loads(git(self.work, "show", publication["commit"] + ":attempt.json"))
+                if status == "UNOBSERVED":
+                    self.assertIsInstance(failure, ReadFailed)
+                    self.assertEqual(published["read_failure"]["read_basis"]["merge"], self.receipt(status))
+                    self.assertIsNone(published["result"])
+                else:
+                    self.assertIsNone(failure)
+                    self.assertEqual(published["result"], value)
+                    self.assertEqual(published["result"]["merge"], self.receipt(status))
+                self.assertNotIn("publication", published)
+                self.assertEqual(native_heads(state, [{"number": 1, "headRefOid": self.head}]),
+                                 {1: self.head})
+                self.assertEqual(native_heads(state, [{"number": 1, "headRefOid": self.base}]), {})
+
     def test_pushed_native_preparation_keeps_custody_after_missing_merge_response(self):
         os.environ.pop("METON_MERGE_PROJECT", None)
         origin = self.root / "origin.git"
@@ -447,6 +480,55 @@ class ReceiptBoundary(unittest.TestCase):
             foreign["prs"]["1"]["prepared"][coordinate] = wrong
             (isolated / "train-foreign.json").write_text(json.dumps(foreign))
             self.assertEqual(native_heads(state, rows, receipts=isolated), {})
+
+    def test_native_landing_keeps_original_commit_field_and_complete_receipt(self):
+        os.environ.pop("METON_MERGE_PROJECT", None)
+        origin = self.root / "origin.git"
+        git(self.root, "clone", "-q", "--bare", "--local", str(self.work), str(origin))
+        git(self.work, "remote", "add", "origin", str(origin))
+        hub = LocalHub(origin)
+        hub.open_pr("topic", "main", "native receipt", number=1)
+        gate = SimpleNamespace(run=lambda base, head, label: {"green": True, "tree": self.repo.tree(head)})
+        self.repo.union_step = self.no_text
+        received = []
+
+        def decision(source):
+            raw = Path(source["receipt"]["path"]).read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), source["receipt"]["sha256"])
+            projected = json.loads(raw)
+            whole = Path(projected["projection_of"]["path"]).read_bytes()
+            self.assertEqual(hashlib.sha256(whole).hexdigest(), projected["projection_of"]["sha256"])
+            saved = json.loads(whole)
+            self.assertEqual(saved["prs"]["1"]["merge"], self.receipt())
+            self.assertEqual(saved["prs"]["1"]["native_tree_head"], self.head)
+            self.assertEqual(saved["families"][0]["steps"][0]["merge"], self.receipt())
+            self.assertEqual(projected["gates"][source["gate_index"]], source["gate"])
+            self.assertEqual(projected["prs"], {"1": {"head_sha": self.head}})
+            received.append(source)
+            return {"status": "OBSERVED", "action": "act_land", "source": source,
+                    "meton": {"task": "original-receipt-control", "observation": "sha256:" + "a" * 64}}
+
+        receipts = self.root / "receipts"
+        owner = Train(self.repo, hub, gate, receipts=receipts, tree_provider=self.supplied(),
+                      landing_decision=decision, max_rounds=1, comment=False, pr_comments=False,
+                      status_checks=False, poll_seconds=0, poll_tries=1)
+        result = owner.run([1])
+        self.assertEqual(len(received), 1, result.get("retry_later"))
+        self.assertEqual(len(result["merges"]), 1, result.get("retry_later"))
+        landed = result["merges"][0]
+        # Original test_train passes this field to the commit's parent reader.
+        self.assertIsInstance(landed["merge"], str)
+        self.assertEqual(landed["merge"], git(origin, "rev-parse", "refs/heads/main"))
+        self.assertEqual(len(self.repo.parents(landed["merge"])), 2)
+        self.assertEqual(landed["merge_observation"], self.receipt())
+        self.assertEqual(landed["observed_tree"], self.tree)
+        self.assertTrue(landed["identity"])
+        saved = json.loads(owner.path.read_text())
+        self.assertEqual(saved["merges"][0], landed)
+        self.assertEqual(saved["prs"]["1"]["prepared"]["merge"], self.receipt())
+        pushed = git(origin, "rev-parse", "refs/heads/topic")
+        self.assertEqual(native_heads(self.root / "state", [{"number": 1, "headRefOid": pushed}],
+                                      receipts=receipts), {1: pushed})
 
     def replay_source(self, command=""):
         state = self.root / "replay-state"

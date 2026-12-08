@@ -437,6 +437,24 @@ class RealGit:
 
     # ---- writes
 
+    def publish_attempt(self, attempt_id: str, files: dict[str, bytes]) -> dict:
+        """One terminal admission attempt as a parentless commit at
+        refs/remotes/<remote>/attempts/<attempt_id>, its files byte for byte, written once:
+        a reader that fetches from this clone receives the attempt's own record."""
+        if not attempt_id or any(c not in "0123456789abcdef" for c in attempt_id):
+            raise ReadFailed("ATTEMPT_ID_UNOBSERVED")
+        entries = []
+        for name in sorted(files):
+            done = self._raw("hash-object", "-w", "--stdin", input=files[name])
+            if done.returncode != 0:
+                raise ReadFailed("GIT_FAILED:hash-object:" + str(done.returncode))
+            entries.append(f"100644 blob {done.stdout.decode().strip()}\t{name}\n")
+        tree = self._out("mktree", input="".join(entries))
+        commit = self._out("commit-tree", tree, "-m", "svrf admission attempt " + attempt_id)
+        ref = f"refs/remotes/{self.remote}/attempts/{attempt_id}"
+        self._out("update-ref", ref, commit, "0" * 40)
+        return {"ref": ref, "commit": commit}
+
     def push_branch(self, commit: str, branch: str) -> None:
         """Advance a branch on the remote to `commit` by refspec (never forced)."""
         done = self._run("push", "-q", self.remote, f"{commit}:refs/heads/{branch}")

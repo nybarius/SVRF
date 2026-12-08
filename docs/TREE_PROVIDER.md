@@ -162,6 +162,13 @@ same object, including a planning refusal that creates no family. A failed
 fresh landing preparation retains its return in the `PREPARE_DIVERGED`
 alert.
 
+The landed `merges` row keeps its original `merge` commit id and stores the
+provider's complete return under `merge_observation`. The configured landing
+decision receives its original projection of gate, PR head, and prior merge
+numbers. That projection names the retained whole receipt by path and digest;
+the whole receipt keeps the native source, tree, exact pair, and prepared-head
+requirement used by subsequent admission and restart reads.
+
 Daemon ticks retain `repair_merges`, including each restack replay's exact
 ancestor and received pair or failed read. The same entries bind a produced
 commit to its observed tree. Existing repair, restack, re-land, and admission

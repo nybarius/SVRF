@@ -215,8 +215,9 @@ def _return_at_line(value: dict, record: Path) -> None:
 
 
 class AdmissionAttempt:
-    def __init__(self, state_dir: Path, pr: int, head: str, base: str, *, clock=time.time, persist=True, source=None):
-        self.clock, self.persist = clock, persist
+    def __init__(self, state_dir: Path, pr: int, head: str, base: str, *, clock=time.time, persist=True, source=None,
+                 publish=None):
+        self.clock, self.persist, self.publish = clock, persist, publish
         self._lock = RLock()
         self._finished = None
         self._terminal_saved = False
@@ -298,6 +299,21 @@ class AdmissionAttempt:
             self._data.update(fields)
             self.snapshot()
 
+    def _publish(self) -> None:
+        """Hand the durable terminal record and its progress bytes to the publisher, once.
+        A failed publication is recorded beside the record; it never changes the admission."""
+        if self.publish is None or not self.persist or not self._terminal_saved or "publication" in self._data:
+            return
+        try:
+            files = {"attempt.json": self.path.read_bytes()}
+            if self.progress_file.is_file():
+                files["progress.jsonl"] = self.progress_file.read_bytes()
+            published = self.publish(self._data["attempt_id"], files)
+            publication = {"ref": published["ref"], "commit": published["commit"], "files": sorted(files)}
+        except Exception as error:
+            publication = {"failure": "ATTEMPT_PUBLICATION_FAILED:" + type(error).__name__}
+        self.update(publication=publication)
+
     def run(self, function, *args):
         token = _CURRENT.set(self)
         try:
@@ -322,6 +338,7 @@ class AdmissionAttempt:
                                 **({"read_basis": failure.read_basis}
                                    if isinstance(failure, ReadFailed) and failure.read_basis is not None else {}),
                             }, admission_seconds=seconds)
+                self._publish()
             return value, failure, seconds
         except BaseException as error:
             with self._lock:
@@ -332,6 +349,7 @@ class AdmissionAttempt:
                             exit=self._data.get("process", {}).get("returncode"),
                             read_failed=isinstance(error, ReadFailed), result=None,
                             read_failure={"type": type(error).__name__, "reason": type(error).__name__})
+                self._publish()
             raise
         finally:
             _CURRENT.reset(token)

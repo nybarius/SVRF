@@ -43,7 +43,7 @@ from .app import build, ensure_clone
 from .config import ConfigError, load
 from .errors import ReadFailed
 from .git import RealGit
-from .github import RealGitHub
+from .github import RealGitHub, app_identity_kwargs
 from .locks import owner_lock, worktree_lock
 from .train import Train
 
@@ -304,7 +304,7 @@ def main(argv: list[str] | None = None, *, github=None) -> int:
         except ReadFailed as failure:
             _print({"tick": "RETRY", "reason": failure.reason})
             return 0
-        hub = github or RealGitHub(config.repo, limit=config.train.snapshot_limit)
+        hub = github or RealGitHub(config.repo, limit=config.train.snapshot_limit, **app_identity_kwargs())
         git = RealGit(config.clone, base=config.base)
         numbers = _numbers(args.merged)
         found, problems = replayer.reconstruct(git, hub.merge_commit, numbers)
