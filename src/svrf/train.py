@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import pr_surface
-from .admission_attempt import process_identity
+from .admission_attempt import native_train_head, process_identity
 from .errors import RateLimited, ReadFailed, StopRequested, check_stop
 from .git import Step
 from .rules import choose_families, chunk
@@ -769,6 +769,15 @@ class Train:
                     if current_pull.get("head_sha") != row["head_sha"]:
                         raise ReadFailed("METON_DECISION_HEAD_MOVED")
                     check_stop(self.stop_requested)
+                if record.get("native_tree_required"):
+                    # The push can succeed before the merge response is available.
+                    # Retain its original read and exact output before that effect.
+                    publication = {"base": current, "head": row["head_sha"],
+                                   "commit": prepared.commit, "tree": prepared.tree, **record}
+                    row["prepared"] = publication
+                    with self.lock:
+                        self.receipt["prs"][str(n)]["prepared"] = publication
+                        self._save()
                 if prepared.commit != row["head_sha"]:
                     self.git.push_branch(prepared.commit, row["head_ref"])
                 pull = self._await_mergeable(n, prepared.commit)
@@ -957,12 +966,12 @@ class Train:
                     if not isinstance(prior, dict):
                         raise ValueError("PR_SHAPE")
                     head = self.rows[n]["head_sha"]
-                    observed = (prior.get("merge") or {}).get("head") == head
-                    if (head and prior.get("head_sha") == head and prior.get("native_tree_head") == head
-                            and (observed or os.environ.get("METON_MERGE_PROJECT"))):
+                    if native_train_head(prior, head, enrolled=bool(os.environ.get("METON_MERGE_PROJECT"))):
                         self.rows[n]["native_tree_head"] = head
-                        if observed:
+                        if "merge" in prior:
                             self.rows[n]["merge"] = prior["merge"]
+                        if "prepared" in prior:
+                            self.rows[n]["prepared"] = prior["prepared"]
         except (OSError, UnicodeError, ValueError) as error:
             raise ReadFailed("NATIVE_MERGE_HISTORY_UNOBSERVED:" + type(error).__name__) from error
 
@@ -984,12 +993,13 @@ class Train:
                             "head_ref": r.get("headRefName") or r.get("head_ref"),
                             "draft": bool(r.get("isDraft")), "title": r.get("title", "")}
             if head and (r.get("native_tree_head") == head or
-                    (previous.get("native_tree_head") == head and
-                     (os.environ.get("METON_MERGE_PROJECT") or (previous.get("merge") or {}).get("head") == head))):
+                    native_train_head(previous, head, enrolled=bool(os.environ.get("METON_MERGE_PROJECT")))):
                 self.rows[n]["native_tree_head"] = head
                 original = r if (r.get("merge") or {}).get("head") == head else previous
                 if (original.get("merge") or {}).get("head") == head:
                     self.rows[n]["merge"] = original["merge"]
+                if "prepared" in original:
+                    self.rows[n]["prepared"] = original["prepared"]
             present.append(n)
         self._receive_native_requirements(present)
         with self.lock:

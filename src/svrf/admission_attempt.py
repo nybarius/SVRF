@@ -337,6 +337,34 @@ class AdmissionAttempt:
             _CURRENT.reset(token)
 
 
+def native_train_head(value: dict, head: str, *, enrolled: bool = False) -> bool:
+    """Receive a train row's input or its exact prepared output from the same occurrence."""
+    if not isinstance(value, dict):
+        raise ValueError("PR_SHAPE")
+    if not isinstance(head, str) or not head:
+        return False
+    merge = value.get("merge") or {}
+    if not isinstance(merge, dict):
+        raise ValueError("MERGE_SHAPE")
+    if (value.get("head_sha") == head and value.get("native_tree_head") == head
+            and (merge.get("head") == head or enrolled)):
+        return True
+    prepared = value.get("prepared") or {}
+    if not isinstance(prepared, dict):
+        raise ValueError("PREPARED_SHAPE")
+    observed = prepared.get("merge") or {}
+    if not isinstance(observed, dict):
+        raise ValueError("MERGE_SHAPE")
+    return bool(prepared.get("native_tree_required") is True
+                and (prepared.get("head") == value.get("head_sha")
+                     or (value.get("head_sha") == head and value.get("native_tree_head") == head))
+                and observed.get("head") == prepared.get("head")
+                and observed.get("base") == prepared.get("base")
+                and observed.get("status") == "CLEAN"
+                and prepared.get("commit") == head
+                and prepared.get("tree") == observed.get("tree"))
+
+
 def native_heads(state_dir: Path, rows: list[dict], history=(), *, receipts: Path | None = None) -> dict[int, str]:
     """Recover requirements from original admission and repair occurrences."""
     wanted = {int(row["number"]): row.get("headRefOid") for row in rows}
@@ -410,9 +438,18 @@ def native_heads(state_dir: Path, rows: list[dict], history=(), *, receipts: Pat
             except FileNotFoundError:
                 paths = []
             for path in paths:
-                if not path.name.startswith("tick-") or path.suffix != ".json":
+                if not path.name.startswith(("tick-", "train-")) or path.suffix != ".json":
                     continue
                 value = json.loads(path.read_text(encoding="utf-8"))
+                if path.name.startswith("train-"):
+                    if (not isinstance(value, dict) or value.get("schema_version") != "svrf.receipt/1"
+                            or not isinstance(value.get("prs"), dict)):
+                        raise ValueError("RECEIPT_SHAPE")
+                    for number, head in wanted.items():
+                        prior = value["prs"].get(str(number))
+                        if prior is not None and native_train_head(prior, head):
+                            found[number] = head
+                    continue
                 if not isinstance(value, dict) or value.get("schema_version") != "svrf.tick/1":
                     raise ValueError("TICK_SHAPE")
                 repairs = value.get("repair_merges", [])

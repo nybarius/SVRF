@@ -118,6 +118,11 @@ read's bound `read_failure.read_basis.merge` also retains that requirement;
 an unavailable read cannot silently reopen textual fallback. The existing tick
 receipts retain repair inputs and their actual output commit and tree, so the
 native requirement also reaches a repaired head and a published successor.
+A landing preparation is retained in its existing train PR row before the
+branch push. Its input pair, returned tree, and exact prepared commit carry
+the same requirement when the push succeeds but the following GitHub read
+fails. Admission and train restart recover that prepared head from the
+original receipt before consulting a provider again.
 A different head gets its own requirement. Losing the configured provider,
 its observation interface, or receiving only a plain tree id cannot restore
 text fallback for a head already served natively.
@@ -126,6 +131,12 @@ The existing attempt fingerprint includes the admission preparation and the
 configured command's receiver, invocation, timeout, and process owner. A
 changed reader therefore reopens a held precheck even when the head and base
 are unchanged; the old same-base conflict shortcut cannot hide that change.
+
+Historical `replay` reads the configured command from its temporary clone
+and receives native requirements from the original admission and train
+receipts. The same observed result reaches replay admission, pair filtering,
+and family planning. A missing provider for a previously served head remains
+`RETRY` with the original failed-read basis in the replay result.
 
 ## Original tree-id comparison protocol
 
@@ -137,6 +148,10 @@ compared with the proposed id; a different id retains Git's tree and records
 
 A required merge needs a source-bound observation. A plain id cannot
 supply its original source pair or conflict evidence.
+
+The optional `history.order = "tests-first"` classifier retains its original
+historical-merge probe through `union_step`. That classifier is enabled by
+its own configuration; `history.order = "off"` does not invoke it.
 
 ## Receipts
 

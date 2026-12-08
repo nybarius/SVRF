@@ -18,10 +18,12 @@ from fakes import git
 from svrf.admission import Admission
 from svrf.admission_attempt import AdmissionAttempt, native_heads
 from svrf.admission_retry import source_identity
+from svrf.config import from_dict
 from svrf.daemon import Daemon
 from svrf.errors import ReadFailed
 from svrf.git import RealGit
-from svrf import rules
+from svrf.localhub import LocalHub
+from svrf import replay, rules
 from svrf.train import Train
 from svrf.tree_provider import TreeCommand
 
@@ -374,6 +376,139 @@ class ReceiptBoundary(unittest.TestCase):
         self.assertIn("PROVIDER_OBSERVATION_REQUIRED", failure.reason)
         changed = {"number": 1, "headRefOid": self.base}
         self.assertEqual(native_heads(state, [changed]), {})
+
+    def test_pushed_native_preparation_keeps_custody_after_missing_merge_response(self):
+        os.environ.pop("METON_MERGE_PROJECT", None)
+        origin = self.root / "origin.git"
+        git(self.root, "clone", "-q", "--bare", "--local", str(self.work), str(origin))
+        git(self.work, "remote", "add", "origin", str(origin))
+        hub = LocalHub(origin)
+        hub.open_pr("topic", "main", "native preparation", number=1)
+        def merge_unavailable(number, head):
+            raise ReadFailed("MERGE_RESPONSE_UNOBSERVED")
+        hub.merge = merge_unavailable
+        gate = SimpleNamespace(run=lambda base, head, label: {"green": True, "tree": self.repo.tree(head)})
+        receipts = self.root / "receipts"
+        owner = Train(self.repo, hub, gate, receipts=receipts, tree_provider=self.supplied(),
+                      max_rounds=1, comment=False, pr_comments=False, status_checks=False,
+                      poll_seconds=0, poll_tries=1)
+        original_push = self.repo.push_branch
+        before_push = []
+        def push(commit, branch):
+            retained = json.loads(owner.path.read_text())["prs"]["1"]["prepared"]
+            self.assertEqual((retained["commit"], retained["tree"]), (commit, self.tree))
+            self.assertEqual(retained["merge"], self.receipt())
+            before_push.append(retained)
+            original_push(commit, branch)
+        self.repo.push_branch = push
+        first = owner.run([1])
+        pushed = git(origin, "rev-parse", "refs/heads/topic")
+        self.assertNotEqual(pushed, self.head)
+        self.assertEqual(self.repo.parents(pushed), [self.head, self.base])
+        self.assertEqual(first["merges"], [])
+        self.assertEqual(len(before_push), 1)
+        rows = hub.snapshot()
+        state = self.root / "state"
+        self.assertEqual(native_heads(state, rows, receipts=receipts), {1: pushed})
+        restarted = Train(self.repo, hub, gate, receipts=receipts, comment=False,
+                          pr_comments=False, status_checks=False)
+        restarted.snapshot([1], rows)
+        self.assertEqual(restarted.rows[1]["native_tree_head"], pushed)
+        # A subsequent snapshot retains the same prepared occurrence on its new head.
+        restarted.snapshot([1], rows)
+        self.assertEqual(restarted.rows[1]["native_tree_head"], pushed)
+        git(self.work, "checkout", "-q", "main")
+        self.path.write_text("def f(): return 3\ndef g(): return 0\n")
+        git(self.work, "commit", "-qam", "next base change")
+        advanced = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "push", "-q", "origin", "main")
+        self.repo.merge_preview = self.no_text
+        self.repo.union_step = self.no_text
+        tree = self.tree
+        class Legacy:
+            def observe(self, *args, **kwargs):
+                return {"status": "LEGACY", "tree": tree, "conflicts": []}
+        for provider, reason in ((None, "PROVIDER_NOT_CONFIGURED"), (Legacy(), "PROVIDER_OBSERVATION_REQUIRED")):
+            row = {**rows[0], "native_tree_head": pushed}
+            daemon = Daemon(self.repo, hub, gate, Admission(self.repo, tree_provider=provider),
+                            state_dir=state, receipts=receipts)
+            value, failure = daemon._read_admission(row, advanced)
+            self.assertIsNone(value)
+            self.assertIsInstance(failure, ReadFailed)
+            self.assertIn(reason, failure.reason)
+            self.assertEqual(failure.read_basis["merge"]["head"], pushed)
+            self.assertEqual(failure.read_basis["merge"]["base"], advanced)
+        self.assertEqual(native_heads(state, [{"number": 1, "headRefOid": advanced}], receipts=receipts), {})
+        original_receipt = json.loads(owner.path.read_text())
+        isolated = self.root / "isolated-receipts"
+        isolated.mkdir()
+        for coordinate, wrong in (("tree", self.repo.tree(self.head)), ("head", self.common), ("base", advanced)):
+            foreign = json.loads(json.dumps(original_receipt))
+            foreign["prs"]["1"]["prepared"][coordinate] = wrong
+            (isolated / "train-foreign.json").write_text(json.dumps(foreign))
+            self.assertEqual(native_heads(state, rows, receipts=isolated), {})
+
+    def replay_source(self, command=""):
+        state = self.root / "replay-state"
+        value = Admission(self.repo, tree_provider=self.supplied())(self.head, self.base)
+        attempt = AdmissionAttempt(state, 1, self.head, self.base)
+        attempt.update(result=value, finished_at=1, terminal_at=1)
+        merged = git(self.work, "commit-tree", self.tree, "-p", self.base, "-p", self.head,
+                     "-m", "recorded native merge")
+        found = [replay.Reconstructed(1, self.base, self.head, merged)]
+        config = from_dict({"repo": "replay/local", "clone": str(self.work), "state_dir": str(state),
+            "gate": {"commands": ["true"]}, "train": {"family_size": 8, "jobs": 1, "rate_floor": 0},
+            "merge": {"tree_command": command, "tree_timeout_seconds": 30}})
+        return config, found
+
+    def test_replay_receives_the_configured_reader_and_exact_original_returns(self):
+        os.environ.pop("METON_MERGE_PROJECT", None)
+        config, found = self.replay_source("configured original reader")
+        for status in ("CLEAN", "CONFLICT", "UNOBSERVED"):
+            with patch.object(replay, "TreeCommand", return_value=self.supplied(status)) as factory:
+                with patch.object(RealGit, "merge_preview", side_effect=self.no_text), \
+                        patch.object(RealGit, "union_step", side_effect=self.no_text):
+                    result = replay.run(config, found)
+            command, directory = factory.call_args.args
+            self.assertEqual(command, config.merge.tree_command)
+            self.assertNotEqual(directory, config.clone)
+            self.assertEqual(factory.call_args.kwargs, {"timeout": 30})
+            received = result["admission"][1]
+            if status == "CLEAN":
+                self.assertEqual(received["decision"], "ADMIT")
+                self.assertEqual(received["merge"], self.receipt())
+                self.assertEqual(result["families"][0]["tree"], self.tree)
+                self.assertTrue(result["families"][0]["steps"][0]["native_tree_required"])
+            elif status == "CONFLICT":
+                self.assertEqual(received["decision"], "HOLD")
+                self.assertEqual(received["merge"], self.receipt("CONFLICT"))
+                self.assertEqual(result["families"], [])
+            else:
+                self.assertEqual(received["decision"], "RETRY")
+                self.assertEqual(received["read_basis"]["merge"], self.receipt("UNOBSERVED"))
+                self.assertEqual(result["families"], [])
+        self.assertEqual(self.snapshot(), self.before)
+
+    def test_replay_cannot_drop_a_recorded_native_head_when_its_provider_is_lost(self):
+        os.environ.pop("METON_MERGE_PROJECT", None)
+        config, found = self.replay_source()
+        with patch.object(RealGit, "merge_preview", side_effect=self.no_text):
+            absent = replay.run(config, found)
+            tree = self.tree
+            class Legacy:
+                def observe(self, *args, **kwargs):
+                    return {"status": "LEGACY", "tree": tree, "conflicts": []}
+            config.merge.tree_command = "configured original reader"
+            with patch.object(replay, "TreeCommand", return_value=Legacy()):
+                legacy = replay.run(config, found)
+        for result, reason in ((absent, "PROVIDER_NOT_CONFIGURED"), (legacy, "PROVIDER_OBSERVATION_REQUIRED")):
+            received = result["admission"][1]
+            self.assertEqual(received["decision"], "RETRY")
+            self.assertIn(reason, received["reason"])
+            self.assertEqual(received["read_basis"]["head"], self.head)
+            self.assertEqual(received["read_basis"]["base"], self.base)
+            self.assertEqual(received["read_basis"]["merge"]["status"], "UNOBSERVED")
+        self.assertEqual(self.snapshot(), self.before)
 
     def test_first_unavailable_native_read_keeps_its_requirement_through_restart(self):
         os.environ.pop("METON_MERGE_PROJECT", None)
