@@ -215,8 +215,9 @@ def _return_at_line(value: dict, record: Path) -> None:
 
 
 class AdmissionAttempt:
-    def __init__(self, state_dir: Path, pr: int, head: str, base: str, *, clock=time.time, persist=True, source=None):
-        self.clock, self.persist = clock, persist
+    def __init__(self, state_dir: Path, pr: int, head: str, base: str, *, clock=time.time, persist=True, source=None,
+                 publish=None):
+        self.clock, self.persist, self.publish = clock, persist, publish
         self._lock = RLock()
         self._finished = None
         self._terminal_saved = False
@@ -298,6 +299,21 @@ class AdmissionAttempt:
             self._data.update(fields)
             self.snapshot()
 
+    def _publish(self) -> None:
+        """Hand the durable terminal record and its progress bytes to the publisher, once.
+        A failed publication is recorded beside the record; it never changes the admission."""
+        if self.publish is None or not self.persist or not self._terminal_saved or "publication" in self._data:
+            return
+        try:
+            files = {"attempt.json": self.path.read_bytes()}
+            if self.progress_file.is_file():
+                files["progress.jsonl"] = self.progress_file.read_bytes()
+            published = self.publish(self._data["attempt_id"], files)
+            publication = {"ref": published["ref"], "commit": published["commit"], "files": sorted(files)}
+        except Exception as error:
+            publication = {"failure": "ATTEMPT_PUBLICATION_FAILED:" + type(error).__name__}
+        self.update(publication=publication)
+
     def run(self, function, *args):
         token = _CURRENT.set(self)
         try:
@@ -322,6 +338,7 @@ class AdmissionAttempt:
                                 **({"read_basis": failure.read_basis}
                                    if isinstance(failure, ReadFailed) and failure.read_basis is not None else {}),
                             }, admission_seconds=seconds)
+                self._publish()
             return value, failure, seconds
         except BaseException as error:
             with self._lock:
@@ -332,9 +349,135 @@ class AdmissionAttempt:
                             exit=self._data.get("process", {}).get("returncode"),
                             read_failed=isinstance(error, ReadFailed), result=None,
                             read_failure={"type": type(error).__name__, "reason": type(error).__name__})
+                self._publish()
             raise
         finally:
             _CURRENT.reset(token)
+
+
+def native_train_head(value: dict, head: str, *, enrolled: bool = False) -> bool:
+    """Receive a train row's input or its exact prepared output from the same occurrence."""
+    if not isinstance(value, dict):
+        raise ValueError("PR_SHAPE")
+    if not isinstance(head, str) or not head:
+        return False
+    merge = value.get("merge") or {}
+    if not isinstance(merge, dict):
+        raise ValueError("MERGE_SHAPE")
+    if (value.get("head_sha") == head and value.get("native_tree_head") == head
+            and (merge.get("head") == head or enrolled)):
+        return True
+    prepared = value.get("prepared") or {}
+    if not isinstance(prepared, dict):
+        raise ValueError("PREPARED_SHAPE")
+    observed = prepared.get("merge") or {}
+    if not isinstance(observed, dict):
+        raise ValueError("MERGE_SHAPE")
+    return bool(prepared.get("native_tree_required") is True
+                and (prepared.get("head") == value.get("head_sha")
+                     or (value.get("head_sha") == head and value.get("native_tree_head") == head))
+                and observed.get("head") == prepared.get("head")
+                and observed.get("base") == prepared.get("base")
+                and observed.get("status") == "CLEAN"
+                and prepared.get("commit") == head
+                and prepared.get("tree") == observed.get("tree"))
+
+
+def native_heads(state_dir: Path, rows: list[dict], history=(), *, receipts: Path | None = None) -> dict[int, str]:
+    """Recover requirements from original admission and repair occurrences."""
+    wanted = {int(row["number"]): row.get("headRefOid") for row in rows}
+    found = {}
+
+    def receive(attempt):
+        if not isinstance(attempt, dict) or attempt.get("schema_version") != "svrf.admission-attempt/1":
+            raise ValueError("ATTEMPT_SHAPE")
+        number, head = attempt.get("pr"), attempt.get("head")
+        if not isinstance(head, str) or not head or number not in wanted or wanted[number] != head:
+            return
+        value = attempt.get("result") or {}
+        if not isinstance(value, dict):
+            raise ValueError("RESULT_SHAPE")
+        merge = value.get("merge") or {}
+        if not isinstance(merge, dict):
+            raise ValueError("MERGE_SHAPE")
+        if (value.get("native_tree_head") == head and merge.get("head") == head
+                and merge.get("base") == attempt.get("base")
+                and merge.get("status") in ("CLEAN", "CONFLICT")):
+            found[number] = head
+        failure = attempt.get("read_failure") or {}
+        if not isinstance(failure, dict):
+            raise ValueError("FAILURE_SHAPE")
+        basis = failure.get("read_basis") or {}
+        if not isinstance(basis, dict):
+            raise ValueError("READ_BASIS_SHAPE")
+        failed_merge = basis.get("merge") or {}
+        if not isinstance(failed_merge, dict):
+            raise ValueError("MERGE_SHAPE")
+        if (failure.get("type") == "ReadFailed" and basis.get("head") == head
+                and basis.get("base") == attempt.get("base")
+                and failed_merge.get("head") == head and failed_merge.get("base") == attempt.get("base")
+                and failed_merge.get("status") in ("CLEAN", "CONFLICT", "UNOBSERVED")):
+            found[number] = head
+
+    def receive_repair(value):
+        if not isinstance(value, dict):
+            raise ValueError("REPAIR_SHAPE")
+        number = value.get("number")
+        if number not in wanted or not value.get("native_tree_required"):
+            return
+        merge = value.get("merge") or {}
+        if not isinstance(merge, dict):
+            raise ValueError("MERGE_SHAPE")
+        if (merge.get("head") != value.get("head") or merge.get("base") != value.get("base")
+                or merge.get("status") not in ("CLEAN", "CONFLICT", "UNOBSERVED")):
+            return
+        head = wanted[number]
+        same_input = isinstance(head, str) and head and head == value.get("head")
+        same_output = (isinstance(head, str) and head and head == value.get("output_commit")
+                       and merge.get("status") == "CLEAN" and value.get("output_tree") == merge.get("tree"))
+        if same_input or same_output:
+            found[number] = head
+
+    try:
+        for value in history:
+            receive(value)
+        directory = Path(state_dir) / "admission-attempts"
+        try:
+            paths = list(directory.iterdir())
+        except FileNotFoundError:
+            paths = []
+        for path in paths:
+            if path.suffix != ".json":
+                continue
+            receive(json.loads(path.read_text(encoding="utf-8")))
+        if receipts is not None:
+            try:
+                paths = list(Path(receipts).iterdir())
+            except FileNotFoundError:
+                paths = []
+            for path in paths:
+                if not path.name.startswith(("tick-", "train-")) or path.suffix != ".json":
+                    continue
+                value = json.loads(path.read_text(encoding="utf-8"))
+                if path.name.startswith("train-"):
+                    if (not isinstance(value, dict) or value.get("schema_version") != "svrf.receipt/1"
+                            or not isinstance(value.get("prs"), dict)):
+                        raise ValueError("RECEIPT_SHAPE")
+                    for number, head in wanted.items():
+                        prior = value["prs"].get(str(number))
+                        if prior is not None and native_train_head(prior, head):
+                            found[number] = head
+                    continue
+                if not isinstance(value, dict) or value.get("schema_version") != "svrf.tick/1":
+                    raise ValueError("TICK_SHAPE")
+                repairs = value.get("repair_merges", [])
+                if not isinstance(repairs, list):
+                    raise ValueError("REPAIRS_SHAPE")
+                for repair in repairs:
+                    receive_repair(repair)
+    except (OSError, UnicodeError, TypeError, ValueError) as error:
+        raise ReadFailed("NATIVE_ADMISSION_HISTORY_UNOBSERVED:" + type(error).__name__) from error
+    return found
 
 
 def command_environment() -> dict:

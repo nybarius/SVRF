@@ -83,7 +83,31 @@ def source_identity(admission, pr: int, head: str, base: str, inputs: dict | Non
         "kind": (_callable_identity(admission.kind, bind_receiver=True)
                  if getattr(admission, "kind", None) is not None else None),
         "root": str(getattr(getattr(admission, "git", None), "root", "")),
+        "prepare": (_callable_identity(admission._prepare)
+                    if callable(getattr(admission, "_prepare", None)) else None),
+        "native_required": bool(head and ((inputs or {}).get("row") or {}).get("native_tree_head") == head),
     }
+    provider = getattr(admission, "tree_provider", None)
+    provider_observed = True
+    if provider is not None:
+        from .tree_provider import TreeCommand
+        if type(provider) is TreeCommand:
+            methods = {name: _callable_identity(getattr(provider, name))
+                       for name in ("observe", "_receive", "_invoke", "_merge_bases")}
+            configuration["tree_provider"] = {
+                "command": provider.command, "root": str(provider.root), "timeout": provider.timeout,
+                "methods": methods,
+            }
+            provider_observed = all(value["bindings_status"] == "OBSERVED" for value in methods.values())
+            try:
+                configuration["tree_provider"]["process_owner"] = hashlib.sha256(
+                    Path(__file__).with_name("_admission_process.py").read_bytes()).hexdigest()
+            except OSError:
+                provider_observed = False
+        else:
+            method = _callable_identity(getattr(provider, "observe", provider), bind_receiver=True)
+            configuration["tree_provider"] = method
+            provider_observed = method["bindings_status"] == "OBSERVED"
     command = _digest(configuration)
     mask = None
     try:
@@ -97,6 +121,7 @@ def source_identity(admission, pr: int, head: str, base: str, inputs: dict | Non
     })
     watch = (inputs or {}).get("admission_watch")
     observed = (callback["code"] is not None and callback["bindings_status"] == "OBSERVED"
+                and provider_observed
                 and mask is not None and (configuration["kind"] is None
                                          or configuration["kind"]["bindings_status"] == "OBSERVED"))
     if watch is not None and isinstance(watch.get("value"), dict) and "unobserved" in watch["value"]:

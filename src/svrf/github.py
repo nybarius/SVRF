@@ -6,10 +6,14 @@ The rate budget read (`gh api rate_limit`) names no repository.
 
 from __future__ import annotations
 
+import base64
 import json
+import os
+from pathlib import Path
 import re
 import subprocess
 import time
+import urllib.request
 
 from .errors import RateLimited, ReadFailed, classify_gh_failure
 
@@ -25,22 +29,72 @@ def gh_argv(args: list[str], repo: str) -> list[str]:
     return ["gh", *args]
 
 
+def app_identity():
+    """The train's own GitHub identity, when the host configures one: SVRF_GITHUB_APP names a directory holding the
+    App's ids (`app.json`: app_id, installation_id) and key (`app.pem`). The returned callable gives an installation
+    token, minted again shortly before it expires. With no configuration: None, and every call keeps the ambient
+    `gh` login. The token is held in this process only."""
+    root = os.environ.get("SVRF_GITHUB_APP")
+    if not root:
+        return None
+    ids, key = Path(root) / "app.json", Path(root) / "app.pem"
+    held = {}
+
+    def token() -> str:
+        now = time.time()
+        if held.get("expires", 0.0) > now + 300:
+            return held["token"]
+        conf = json.loads(ids.read_text(encoding="utf-8"))
+        b64 = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+        claims = {"iat": int(now) - 60, "exp": int(now) + 540, "iss": str(int(conf["app_id"]))}
+        signing = ".".join(b64(json.dumps(part, separators=(",", ":")).encode())
+                           for part in ({"alg": "RS256", "typ": "JWT"}, claims))
+        signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(key)], input=signing.encode(),
+                                   capture_output=True, check=True, timeout=30).stdout
+        request = urllib.request.Request(
+            f"https://api.github.com/app/installations/{int(conf['installation_id'])}/access_tokens", method="POST",
+            headers={"Authorization": f"Bearer {signing}.{b64(signature)}", "Accept": "application/vnd.github+json",
+                     "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "svrf-train"})
+        with urllib.request.urlopen(request, timeout=30) as answer:
+            body = json.load(answer)
+        from datetime import datetime
+        held.update(token=body["token"],
+                    expires=datetime.fromisoformat(body["expires_at"].replace("Z", "+00:00")).timestamp())
+        return held["token"]
+    return token
+
+
+def app_identity_kwargs() -> dict:
+    """`identity=` for RealGitHub when the host configures the train's App, else nothing (unchanged behaviour)."""
+    identity = app_identity()
+    return {} if identity is None else {"identity": identity}
+
+
 class RealGitHub:
     SNAPSHOT_FIELDS = "number,title,body,isDraft,headRefName,headRefOid,baseRefName,labels,isCrossRepository"
 
-    def __init__(self, repo: str, limit: int = 300):
+    def __init__(self, repo: str, limit: int = 300, identity=None):
         self.repo = repo
         self.limit = limit
+        # Reads and comments spend the train's own App allowance when one is configured, so workers writing as the
+        # account cannot drain the budget the train needs to land their work. The merge stays with the account.
+        self.identity = identity
         self.calls = {"graphql": 0, "rest": 0}
 
-    def _gh(self, args: list[str], kind: str | None) -> str:
+    def _gh(self, args: list[str], kind: str | None, *, as_account: bool = False) -> str:
         argv = gh_argv(args, self.repo)
+        env = None
+        if self.identity is not None and not as_account:
+            try:
+                env = dict(os.environ, GH_TOKEN=self.identity())
+            except Exception as exc:
+                raise ReadFailed("GITHUB_APP_TOKEN_UNOBSERVED") from exc
         if args and args[0] == "api" and args != ["api", "rate_limit"]:
             argv.append("--include")
         if kind:
             self.calls[kind] += 1
         try:
-            done = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+            done = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
         except subprocess.TimeoutExpired as exc:
             raise ReadFailed("GH_TIMEOUT:60") from exc
         except OSError as exc:
@@ -147,7 +201,7 @@ class RealGitHub:
     def merge(self, number: int, sha: str) -> str:
         """Merge with a merge commit, pinned to `sha`: GitHub refuses if the head moved."""
         value = json.loads(self._gh(["api", "-X", "PUT", f"repos/{self.repo}/pulls/{number}/merge",
-                                     "-f", "merge_method=merge", "-f", f"sha={sha}"], "rest"))
+                                     "-f", "merge_method=merge", "-f", f"sha={sha}"], "rest", as_account=True))
         if not value.get("merged") or not value.get("sha"):
             raise ReadFailed(f"MERGE_NOT_CONFIRMED:{value.get('message', '')[:120]}")
         return value["sha"]

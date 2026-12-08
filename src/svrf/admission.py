@@ -132,14 +132,18 @@ class Admission:
 
     def __init__(self, git, *, order: str = "off", kind: Callable[[str], str] | None = None,
                  refactor_prefixes: tuple[str, ...] = ("refactor", "perf"), command: str = "",
-                 timeout: float = 600, pool: Path | str | None = None, slots: int = 1):
+                 timeout: float = 600, pool: Path | str | None = None, slots: int = 1,
+                 tree_provider=None):
         self.git, self.order, self.kind = git, order, kind
+        self.tree_provider = tree_provider
         self.refactor_prefixes, self.command, self.timeout = refactor_prefixes, command, timeout
         self.pool = SlotPool(Path(pool), slots) if pool is not None else None
 
-    def __call__(self, head: str, base: str, pr: int | None = None, *, cancelled=None) -> dict:
+    def __call__(self, head: str, base: str, pr: int | None = None, *, cancelled=None,
+                 native_required: bool = False) -> dict:
         merge_read = {}
-        value = self._prepare(head, base, cancelled=cancelled, merge_read=merge_read)
+        value = self._prepare(head, base, cancelled=cancelled, merge_read=merge_read,
+                              native_required=native_required)
         if value["verdict"] == "LANDED" or "checks_not_run" in value:
             return value
         consumed = None
@@ -162,18 +166,46 @@ class Admission:
                 })
         return value
 
-    def _prepare(self, head: str, base: str, *, cancelled=None, merge_read: dict | None = None) -> dict:
+    def _prepare(self, head: str, base: str, *, cancelled=None, merge_read: dict | None = None,
+                 native_required: bool = False) -> dict:
         """The original native checks, with optional separate custody of their merge read."""
         if cancelled is not None and cancelled.is_set():
             raise ReadFailed("ADMISSION_CANCELLED")
         if self.git.is_ancestor(head, base):
             return {"verdict": "LANDED", "residuals": [], "changed": []}
         residuals: list[str] = []
-        merge = self.git.merge_preview(base, head)
+        from .train import Train
+        required = native_required or Train._native_tree_required(head)
+        native = None
+        if self.tree_provider is not None:
+            try:
+                native = self.tree_provider.observe(head, base, required=required,
+                    **({"cancelled": cancelled} if cancelled is not None else {}))
+            except Exception as error:
+                native = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                          "base": base, "head": head,
+                          "read_failure": "PROVIDER_FAILED:" + type(error).__name__}
+        elif required:
+            native = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                      "head": head, "base": base, "ancestor_override": None,
+                      "read_failure": "PROVIDER_NOT_CONFIGURED"}
+        if native is not None and native["status"] == "LEGACY":
+            if required:
+                native = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                          "head": head, "base": base, "ancestor_override": None,
+                          "read_failure": "PROVIDER_OBSERVATION_REQUIRED", "provider_return": native}
+                raise ReadFailed("NATIVE_MERGE_TREE_UNOBSERVED:PROVIDER_OBSERVATION_REQUIRED",
+                                 read_basis={"head": head, "base": base, "merge": native})
+            native = None
+        merge = native if native is not None else self.git.merge_preview(base, head)
         if merge_read is not None:
             merge_read.update(merge)
+        if merge["status"] == "UNOBSERVED":
+            raise ReadFailed("NATIVE_MERGE_TREE_UNOBSERVED:" + merge["read_failure"],
+                             read_basis={"head": head, "base": base, "merge": merge})
         if merge["status"] == "FAILED":
             raise ReadFailed(merge.get("reason") or "MERGE_PREVIEW_FAILED")
+        observed = {"merge": merge, "native_tree_head": head} if native is not None else {}
         residuals += [f"merge:CONFLICT:{p}" for p in merge["conflicts"]]
         changed = self.git.changed_paths(base, head)
         if self.order == "tests-first" and self.kind is not None:
@@ -181,15 +213,17 @@ class Admission:
             if result != "CLEAN":
                 residuals.append(f"history:{result}")
         union = getattr(self.git, "union", None)
-        if (self.command and merge["status"] == "CONFLICT" and callable(union)
-                and any(union(path) is False for path in merge["conflicts"])):
+        if (self.command and merge["status"] == "CONFLICT" and
+                (native is not None or (callable(union)
+                 and any(union(path) is False for path in merge["conflicts"])))):
             # This fresh native conflict already blocks this exact base/head.
             # The configured command remains unobserved, not successful.
             if cancelled is not None and cancelled.is_set():
                 raise ReadFailed("ADMISSION_CANCELLED")
             return {"verdict": "HELD", "residuals": residuals, "changed": changed,
-                    "native_conflict_base": base, "checks_not_run": ["admission_command"]}
-        return {"verdict": "HELD" if residuals else "MERGEABLE", "residuals": residuals, "changed": changed}
+                    "native_conflict_base": base, "checks_not_run": ["admission_command"], **observed}
+        return {"verdict": "HELD" if residuals else "MERGEABLE", "residuals": residuals,
+                "changed": changed, **observed}
 
     def _command(self, head: str, base: str, pr: int | None = None, *, cancelled=None) -> tuple[list[str], list[dict] | None]:
         if self.pool is None:

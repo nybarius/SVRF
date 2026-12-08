@@ -1,70 +1,179 @@
-# A tree provider for the family merges
+# A tree provider for admission and family merges
 
-Every commit SVRF lands is built from one merge step: a pull request's head merged with
-the base (or with the fold of the earlier pull requests in its family), union-merge paths
-resolved, committed with plumbing. Git builds those trees. If you have another merge
-engine you want to run on real traffic, `[merge] tree_command` lets the train ask it for
-each step's tree and cross-check the answer against git's, without ever trusting it.
+The configured `[merge] tree_command` serves admission, pairwise compatibility,
+family merges, repair, re-land, and restack. It runs in the train's clone with both source
+commits and their merge bases. The command can return a complete JSON merge
+observation, or use the original plain tree-id comparison protocol.
 
 ```toml
 [merge]
-tree_command = "my-merge-engine --print-tree"   # "" (the default): git alone
-tree_timeout_seconds = 120                      # per step; a timeout falls back to git
+tree_command = "my-merge-engine"
+tree_timeout_seconds = 120
 ```
 
-Unset, nothing changes: no command runs and the receipts are exactly as before.
+With no command configured, the existing Git path remains in use. An enrolled
+head still requires its native provider.
 
-## What the command is given
-
-For each merge step the train builds — while folding a family for its gate, and again
-while preparing each pull request's branch for its merge — the command is run with
-`bash -c` in the train's clone, with:
+## What the command receives
 
 | Variable | Value |
 | --- | --- |
-| `SVRF_MERGE_OURS` | the pull request's head (git's "ours") |
-| `SVRF_MERGE_THEIRS` | the base, or the fold so far (git's "theirs") |
-| `SVRF_MERGE_BASES` | their merge bases (`git merge-base --all`), space separated |
-| `SVRF_CLONE` | the clone; also the working directory |
+| `SVRF_MERGE_OURS` | The pull request's head, or the second head in a pair read |
+| `SVRF_MERGE_THEIRS` | The base, accumulated fold, or first head in a pair read |
+| `SVRF_MERGE_BASES` | The source commits' merge bases, space separated |
+| `SVRF_CLONE` | The clone and working directory |
+| `SVRF_NATIVE_TREE_REQUIRED` | `1` when the original head requirement must survive a moved address |
+| `SVRF_MERGE_PREPARED_COMMIT` | An already prepared commit, when one exists |
+| `SVRF_MERGE_ANCESTOR` | The exact original first parent when replaying a restacked commit; absent otherwise |
 
-It prints the tree id of the merge on the first line of its output and exits 0. Only the
-id is read: a step that uses the provider's answer commits the tree git itself wrote,
-which is the same tree.
+A native JSON read does not require a text merge to produce a prepared commit.
+Fast forwards can supply the existing ancestor result. The original comparison
+route continues to supply its prepared Git commit.
 
-Steps git does not merge into a new commit are not offered: a head already in the base,
-a base already in the head, a conflict, or a failed read. The pairwise conflict read, the
-admission check, repairs and re-lands never run the command.
+The original Linux command owner retains all descendants through return,
+cancellation, and timeout cleanup. Admission cancellation also stops an in-flight
+provider read before its slot is released.
 
-## How the answer is used
+## Source-bound JSON protocol
 
-Git's own merge tree is always computed, exactly as without a provider. Then:
+The command writes one JSON object on stdout. Its exit status identifies the
+same result:
 
-| The command | The step uses | Recorded |
-| --- | --- | --- |
-| printed git's tree | that tree | `tree_source: "provider"` |
-| printed a different tree | git's tree | `tree_source: "git"`, `tree_provider: "PROVIDER_MISMATCH"`, `proposed_tree` |
-| exited non-zero | git's tree | `PROVIDER_EXIT:<code>:<last stderr line>` |
-| ran past `tree_timeout_seconds` | git's tree | `PROVIDER_TIMEOUT` (its whole process group is killed) |
-| printed no tree id | git's tree | `PROVIDER_OUTPUT_INVALID` |
-| could not be started, or the merge bases could not be read | git's tree | `PROVIDER_UNAVAILABLE:<error>`, `MERGE_BASES_UNREAD` |
+| `status` | Exit | `tree` | `conflicts` |
+| --- | --- | --- | --- |
+| `CLEAN` | `0` | Existing Git tree id | Empty list |
+| `CONFLICT` | `1` | `null` | Nonempty list of paths |
+| `UNOBSERVED` | `126` | `null` | Empty list |
 
-The provider can never put a tree on the base that git did not produce, and nothing it
-does can hold a pull request, fail a gate or stop a landing. Every landed tree is still
-compared with the gated tree after its merge, as always.
+Every result binds `base` to `SVRF_MERGE_THEIRS` and `head` to
+`SVRF_MERGE_OURS`. An optional `lane_order` must equal
+`[SVRF_MERGE_OURS, SVRF_MERGE_THEIRS]`. `ancestor_override` must equal
+`SVRF_MERGE_ANCESTOR` when that variable is present, and be absent or `null`
+otherwise. The override names an existing commit. A restack supplies the
+replayed commit's original first parent; it does not assert that this commit
+is a common ancestor of the current heads. The provider owns the merge read
+and its evidence.
 
-## Where it shows up
-
-Each step of a family in the round receipt, and each merge row, carries `tree_source`
-(and the reason when git's tree was used). The receipt has the totals:
+For example, a clean result is:
 
 ```json
-"tree_provider": {"consulted": 4, "provider": 3, "git": 1, "reasons": {"PROVIDER_MISMATCH": 1}}
+{
+  "status": "CLEAN",
+  "base": "<SVRF_MERGE_THEIRS>",
+  "head": "<SVRF_MERGE_OURS>",
+  "ancestor_override": null,
+  "lane_order": ["<SVRF_MERGE_OURS>", "<SVRF_MERGE_THEIRS>"],
+  "tree": "<tree id>",
+  "conflicts": []
+}
 ```
 
-and `svrf run --once` prints the same totals for the round (also kept in the state's
-`last_tick`). A reason's counted part is its first two fields, so exit codes are counted
-separately and stderr text is not.
+An unavailable result also contains a nonempty `read_failure`. A conflicting
+result retains the provider's exact original pair and source evidence in
+additional fields. SVRF preserves the complete received object; it does not
+reconstruct that evidence from paths.
 
-The command runs once per merge step: twice per landed pull request (once in the gated
-fold, once when its branch is prepared), plus once per step of a replanned bisection
-half. Keep it well inside the timeout; the gate and the landing wait for it.
+The receiver refuses duplicate JSON keys, a different source pair, a changed
+lane order, a status/exit mismatch, inconsistent path or tree fields, and a tree
+that cannot be read from the clone's Git object database. An unavailable or
+malformed result is a failed read for retry. It never becomes a merge conflict
+or a successful text fallback.
+
+## Where the result is used
+
+Admission receives the provider before its textual preview and before running
+the configured admission command. A clean return continues to the original
+history and admission checks. A conflict retains its exact source result and
+holds the head; it cannot be routed into a textual union repair merely because
+the file matches a union pattern. An unavailable return raises the original
+`ReadFailed` and leaves the head available for retry.
+
+The same receiver serves the pairwise compatibility read. A clean native pair
+is not excluded by a textual conflict. A native conflict remains a conflict
+even on a configured union path, and an unreadable pair retains its failed
+read.
+
+The family fold and landing preparation use the command's existing tree
+directly. Git validates the tree object and creates the commit with the
+original parent order, head then accumulated base. An existing fast-forward
+commit is reused only when its tree is the returned tree. This path does not
+run `merge-tree` or `union_step` a second time. The original gate, fresh
+landing read, and comparison between the prepared tree and gated tree remain
+in force.
+
+Repair and re-land use the same merge-step function as the family fold.
+Restacking first receives the expected tree from that function, then replays
+each original child commit through the configured command. For those replay
+reads, `OURS` is the current replay parent and `THEIRS` is the original child
+commit; `SVRF_MERGE_ANCESTOR` is that child's original first parent. Git keeps
+the original author and message when it creates each linear replay commit.
+The final tree must still equal the previewed tree before publication. A
+native conflict or failed read at any replay stops before any branch push.
+
+Admission passes the head's native requirement into the existing train row.
+Planning, bisection, and later landing reads retain that same head requirement.
+The original admission-attempt files and train receipts restore it after a
+restart, even when the old address environment is absent. An original failed
+read's bound `read_failure.read_basis.merge` also retains that requirement;
+an unavailable read cannot silently reopen textual fallback. The existing tick
+receipts retain repair inputs and their actual output commit and tree, so the
+native requirement also reaches a repaired head and a published successor.
+A landing preparation is retained in its existing train PR row before the
+branch push. Its input pair, returned tree, and exact prepared commit carry
+the same requirement when the push succeeds but the following GitHub read
+fails. Admission and train restart recover that prepared head from the
+original receipt before consulting a provider again.
+A different head gets its own requirement. Losing the configured provider,
+its observation interface, or receiving only a plain tree id cannot restore
+text fallback for a head already served natively.
+
+The existing attempt fingerprint includes the admission preparation and the
+configured command's receiver, invocation, timeout, and process owner. A
+changed reader therefore reopens a held precheck even when the head and base
+are unchanged; the old same-base conflict shortcut cannot hide that change.
+
+Historical `replay` reads the configured command from its temporary clone
+and receives native requirements from the original admission and train
+receipts. The same observed result reaches replay admission, pair filtering,
+and family planning. A missing provider for a previously served head remains
+`RETRY` with the original failed-read basis in the replay result.
+
+## Original tree-id comparison protocol
+
+A command that exits zero and prints a tree id on its first line explicitly
+uses the original comparison protocol. For an unenrolled admission or pair
+read, Git still supplies the merge result. For family steps, Git's tree is
+compared with the proposed id; a different id retains Git's tree and records
+`PROVIDER_MISMATCH`. The in-process `propose` interface remains available.
+
+A required merge needs a source-bound observation. A plain id cannot
+supply its original source pair or conflict evidence.
+
+The optional `history.order = "tests-first"` classifier retains its original
+historical-merge probe through `union_step`. That classifier is enabled by
+its own configuration; `history.order = "off"` does not invoke it.
+
+## Receipts
+
+The original admission attempt stores the complete result under `merge`.
+Pairwise receipts include `observations`; conflicting or unreadable pairs
+also retain their `merge` object. Family steps and per-PR records carry the
+same object, including a planning refusal that creates no family. A failed
+fresh landing preparation retains its return in the `PREPARE_DIVERGED`
+alert.
+
+The landed `merges` row keeps its original `merge` commit id and stores the
+provider's complete return under `merge_observation`. The configured landing
+decision receives its original projection of gate, PR head, and prior merge
+numbers. That projection names the retained whole receipt by path and digest;
+the whole receipt keeps the native source, tree, exact pair, and prepared-head
+requirement used by subsequent admission and restart reads.
+
+Daemon ticks retain `repair_merges`, including each restack replay's exact
+ancestor and received pair or failed read. The same entries bind a produced
+commit to its observed tree. Existing repair, restack, re-land, and admission
+check results are retained beside them in the original tick receipt.
+
+The existing provider counters still record consultations, provider returns,
+Git comparisons, and unavailable reads. This lets a deployment compare its
+old textual holds with actual newly admitted and landed heads.

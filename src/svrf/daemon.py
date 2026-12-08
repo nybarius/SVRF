@@ -47,13 +47,13 @@ from typing import Callable
 
 from . import rules
 from .admission import Admission
-from .admission_attempt import AdmissionAttempt
+from .admission_attempt import AdmissionAttempt, native_heads
 from .admission_retry import failure_retry_key, retain_failure, source_identity
 from .train_events import project_receipt
 from .errors import RateLimited, ReadFailed
 from .locks import owner_lock
 from . import pr_surface
-from .train import Train, post_surface, reason_line
+from .train import Train, merge_step as read_merge_step, post_surface, reason_line
 
 _tick_serial = itertools.count()
 STATE_SCHEMA = "svrf.state/1"
@@ -194,6 +194,7 @@ class Daemon:
             "admitted", "held", "merged", "skipped", "retry_later", "reasons", "tree_provider", "deferred",
             "inflight", "admission_attempts", "admission_seconds", "wall_seconds",
             "admission_capacity", "admission_priority", "admission_backoff", "refill_stopped", "admission_cancelled",
+            "repair_merges",
         ) if k in summary}
         state["last_tick"]["admission_sources"] = {
             str(n): {"head": inputs["row"].get("headRefOid"), "base": inputs["admission_base"]}
@@ -354,6 +355,8 @@ class Daemon:
         # Only the built-in Admission takes the PR number (SVRF_PR); other callables keep (head, base).
         extra = (row["number"],) if isinstance(self.admission, Admission) and row.get("number") is not None else ()
         options = {"cancelled": cancelled} if cancelled is not None else {}
+        if isinstance(self.admission, Admission) and head and row.get("native_tree_head") == head:
+            options["native_required"] = True
         def before_admission():
             if cancelled is not None and cancelled.is_set():
                 raise ReadFailed("ADMISSION_CANCELLED")
@@ -398,6 +401,16 @@ class Daemon:
             self.save(state, summary)
             return None
         by_number = {int(r["number"]): r for r in rows}
+        if isinstance(self.admission, Admission):
+            try:
+                retained = native_heads(self.state_dir, rows, (state.get("admission_history") or {}).values(),
+                                        receipts=self.receipts)
+            except ReadFailed as failure:
+                summary.update(tick="RETRY", reason=failure.reason)
+                self.save(state, summary)
+                return None
+            for number, head in retained.items():
+                by_number[number]["native_tree_head"] = head
         # Unlike round_rows, priority eligibility must forget heads absent from this snapshot.
         self._priority_heads = {number: row.get("headRefOid") for number, row in by_number.items()}
         self._cancel_obsolete_admissions(by_number)
@@ -604,7 +617,8 @@ class Daemon:
             return None
         merge = {} if refresh else basis.get("merge") or {}
         try:
-            prepared = (self.admission._prepare(head, base, merge_read=merge) if refresh
+            prepared = (self.admission._prepare(head, base, merge_read=merge,
+                        native_required=(basis.get("merge") or {}).get("head") == head) if refresh
                         else basis.get("prepared") or {})
         except ReadFailed:
             return None
@@ -664,7 +678,8 @@ class Daemon:
             source = source_identity(self.admission, n, row.get("headRefOid"), base,
                                      self.round_inputs.get(n))
             attempt = AdmissionAttempt(self.state_dir, n, row.get("headRefOid"), base,
-                                       clock=self.clock, persist=not self.dry_run, source=source)
+                                       clock=self.clock, persist=not self.dry_run, source=source,
+                                       publish=getattr(self.git, "publish_attempt", None))
             self._pending_attempt_history[attempt._data["attempt_id"]] = attempt
             self.inflight[n] = {"future": self._pool.submit(attempt.run, self._timed_read, row, base, cancelled),
                                 "row": row, "base": base, "cancelled": cancelled,
@@ -702,7 +717,8 @@ class Daemon:
                "merged": summary["merged"], "inflight": summary["inflight"], "receipts": summary["receipts"]}
         row.update({key: summary[key] for key in
                     ("admission_capacity", "admission_priority", "refill_stopped", "admission_cancelled",
-                     "stop_requested") if key in summary})
+                     "stop_requested", "repair_merges", "repaired", "restacked", "relanded",
+                     "repair_checks") if key in summary})
         self.receipts.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(self.clock()))
         path = self.receipts / f"tick-{stamp}-{os.getpid()}-{next(_tick_serial):04d}.json"
@@ -816,6 +832,9 @@ class Daemon:
                 state["held"].pop(str(n), None)
                 decision, cls = rules.admission_decision(value, self.is_union, reland=self.reland_enabled)
                 residuals = list(value.get("residuals") or [])
+                if value.get("native_tree_head") == row.get("headRefOid"):
+                    row["native_tree_head"] = value["native_tree_head"]
+                    row["merge"] = value["merge"]
                 if decision == "ADMIT":
                     admitted.append(n)
                     batch.append(n)
@@ -971,6 +990,12 @@ class Daemon:
                       **{**self.train_options, "hold_label": self.hold_label,
                          "stop_requested": lambda: self._stop_requested}, **serving)
         receipt = train.run(admitted, rows=rows)
+        for number, retained in receipt["prs"].items():
+            row = by_number.get(int(number))
+            if row and retained.get("native_tree_head") == row.get("headRefOid"):
+                row["native_tree_head"] = retained["native_tree_head"]
+                if "merge" in retained:
+                    row["merge"] = retained["merge"]
         summary["receipt"] = str(train.path)
         summary["receipts"].append(str(train.path))
         summary["stopped"] = summary["stopped"] or receipt.get("stopped", False)
@@ -990,6 +1015,12 @@ class Daemon:
             n = int(hold["number"])
             row = by_number.get(n)
             if row is None or n in repaired:
+                continue
+            merge = row.get("merge") or {}
+            if (row.get("native_tree_head") == row.get("headRefOid")
+                    and merge.get("head") == row.get("headRefOid") and merge.get("status") == "CONFLICT"):
+                self.hold(row, hold["reason"], state, summary, failing=hold.get("failing") or [],
+                          paths=merge["conflicts"], extra={"native_tree_head": row["native_tree_head"], "merge": merge})
                 continue
             lines = [f"{rules.MERGE_CONFLICT}{p}" for p in hold.get("paths") or []] if hold["reason"] == "CONFLICT" else []
             cls = rules.repair_class(lines, self.is_union)
@@ -1027,6 +1058,13 @@ class Daemon:
         The base is read once per round and fetched only when it moved since the hold."""
         if not held or held.get("head") != row.get("headRefOid"):
             return None
+        if held.get("reason") in ("ADMISSION_HELD", "RELAND_ADMISSION_HELD"):
+            source = source_identity(self.admission, int(row["number"]), row.get("headRefOid"),
+                                     held.get("base_sha"), {"row": row})
+            current = self._admission_binding(source)
+            if current != self._admission_binding(held.get("admission_source") or {}):
+                return (f"{held.get('watch_digest')}:admission-source:"
+                        f"{current['command_fingerprint']}:{current['environment_fingerprint']}")
         if (isinstance(held.get("native_conflict_base"), str)
                 and held["native_conflict_base"] == held.get("base_sha")):
             # A native conflict is bound to the complete base commit. Path or
@@ -1044,12 +1082,6 @@ class Daemon:
             # environment too. Reuse the attempt owner's identities, not a new
             # scheduler or a reset of the retained failed occurrence. A legacy
             # hold without that basis has an unobserved read and is checked once.
-            source = source_identity(
-                self.admission, int(row["number"]), row.get("headRefOid"), held.get("base_sha"))
-            current = self._admission_binding(source)
-            if current != self._admission_binding(held.get("admission_source") or {}):
-                return (f"{held.get('watch_digest')}:admission-source:"
-                        f"{current['command_fingerprint']}:{current['environment_fingerprint']}")
             if isinstance(self.admission, Admission) and "admission_read_basis" not in held:
                 # Old holds did not retain the native composition, including
                 # subclasses whose unchanged __call__ delegates to Admission.
@@ -1234,6 +1266,24 @@ class Daemon:
 
     # ---- holds, repairs, re-lands
 
+    def _merge_step(self, row: dict, base: str, head: str, message: str,
+                    summary: dict, operation: str, *, legacy_step=None):
+        """Use the fold's existing reader and retain its complete repair occurrence."""
+        provider = self.train_options.get("tree_provider")
+        if provider is None:
+            provider = getattr(self.admission, "tree_provider", None)
+        step, record = read_merge_step(self.git, provider, base, head, message,
+            native_required=bool(head and row.get("native_tree_head") == head), legacy_step=legacy_step)
+        if record:
+            summary.setdefault("repair_merges", []).append({"number": int(row["number"]),
+                "operation": operation, "base": base, "head": head,
+                "output_commit": step.commit, "output_tree": step.tree, **record})
+        if record.get("native_tree_required"):
+            row["native_tree_head"] = head
+            if "merge" in record:
+                row["merge"] = record["merge"]
+        return step, record
+
     def hold(self, row: dict, reason: str, state: dict, summary: dict, failing=(), paths=(), cls=None,
              extra: dict | None = None) -> None:
         n = int(row["number"])
@@ -1267,7 +1317,7 @@ class Daemon:
             entry["surfaced"] = shown
 
     def repair(self, row: dict, cls: str, lines: list[str], state: dict, summary: dict) -> None:
-        """Union-merge the current base into the branch and push it by refspec; the new
+        """Merge the current base into the branch and push it by refspec; the new
         head is read next round."""
         n = int(row["number"])
         head, ref = row.get("headRefOid"), row.get("headRefName")
@@ -1276,12 +1326,14 @@ class Daemon:
             return
         try:
             base = self.git.main_sha()
-            step = self.git.repair_step(base, head, f"Merge {self.base} into {ref} (repair: {cls})")
+            step, record = self._merge_step(row, base, head, f"Merge {self.base} into {ref} (repair: {cls})",
+                                           summary, "REPAIR", legacy_step=self.git.repair_step)
         except ReadFailed as failure:
             self._retry(summary, n, f"REPAIR:{failure.reason}")
             return
         if step.status == "CONFLICT":
-            self.hold(row, "REPAIR_CONFLICT", state, summary, failing=lines, paths=step.conflicts, cls=cls)
+            self.hold(row, "REPAIR_CONFLICT", state, summary, failing=lines, paths=step.conflicts, cls=cls,
+                      extra=record)
             return
         if step.status != "CLEAN" or step.commit == head:
             self._retry(summary, n, f"REPAIR:{step.reason}" if step.status != "CLEAN" else "REPAIR:NOTHING_TO_MERGE")
@@ -1299,7 +1351,7 @@ class Daemon:
         commits (those after the parent head that was re-landed) onto the ordered branch,
         push them to `<branch>-restacked` and open a pull request on the ordered branch that
         supersedes the child. Restacked only onto an open ordered pull request, and only when
-        the rebuilt tree is exactly git's merge of the child's head and the ordered head;
+        the rebuilt tree is the observed merge of the child's head and the ordered head;
         otherwise held. The record it leaves lets the child's own children follow."""
         n = int(row["number"])
         head, ref, title = row.get("headRefOid"), row.get("headRefName"), row.get("title", "")
@@ -1315,22 +1367,32 @@ class Daemon:
             self.hold(row, "PARENT_CLOSED_UNMERGED", state, summary, paths=[row.get("baseRefName")])
             return
         try:
-            expected = self.git.union_step(onto["head_sha"], head, f"Merge {parent['ref']} into {ref}")
+            expected, record = self._merge_step(row, onto["head_sha"], head,
+                f"Merge {parent['ref']} into {ref}", summary, "RESTACK_PREVIEW")
         except ReadFailed as failure:
             self._retry(summary, n, f"RESTACK:{failure.reason}")
             return
         if expected.status == "CONFLICT":
-            self.hold(row, "RESTACK_CONFLICT", state, summary, paths=expected.conflicts)
+            self.hold(row, "RESTACK_CONFLICT", state, summary, paths=expected.conflicts, extra=record)
             return
         if expected.status != "CLEAN":
             self._retry(summary, n, f"RESTACK:{expected.reason}")
             return
-        result = self.git.restack(parent["head"], head, onto["head_sha"])
+        provider = self.train_options.get("tree_provider") or getattr(self.admission, "tree_provider", None)
+        required = bool(head and row.get("native_tree_head") == head)
+        options = ({"tree_provider": provider, "native_required": required}
+                   if required or callable(getattr(provider, "observe", None)) else {})
+        result = self.git.restack(parent["head"], head, onto["head_sha"], **options)
+        observations = getattr(result, "observations", [])
+        if observations:
+            summary.setdefault("repair_merges", []).append({"number": n, "operation": "RESTACK_REPLAY",
+                "base": onto["head_sha"], "head": head, "observations": observations})
         if result.status == "FAILED":
             self._retry(summary, n, f"RESTACK:{result.reason}")
             return
         if result.status == "CONFLICT":
-            self.hold(row, "RESTACK_CONFLICT", state, summary)
+            self.hold(row, "RESTACK_CONFLICT", state, summary, paths=getattr(result, "conflicts", []),
+                      extra={"observations": observations} if observations else None)
             return
         if result.tree != expected.tree:
             self.hold(row, "RESTACK_TREE_MISMATCH", state, summary)
@@ -1343,10 +1405,15 @@ class Daemon:
             self._retry(summary, n, f"RESTACK:{failure.reason}")
             return
         body = (f"Supersedes #{n}: its own commits replayed onto #{parent['new_number']} "
-                f"(`{parent['ref']}`, the ordered re-land of its parent), ending on exactly git's "
+                f"(`{parent['ref']}`, the ordered re-land of its parent), ending on the observed "
                 "merge of the two heads.\n\n" + _strip_trailers(row.get("body") or ""))
         try:
             new_number = self.gh.open_pr(new_ref, parent["ref"], title, body)
+            if record.get("native_tree_required"):
+                summary.setdefault("repair_merges", []).append({"number": new_number, "source_number": n,
+                    "operation": "RESTACK_SUCCESSOR", "base": onto["head_sha"], "head": head,
+                    "output_commit": final, "output_tree": result.tree, **record,
+                    "observations": observations})
             self.gh.comment(n, f"Superseded by #{new_number} (restacked onto #{parent['new_number']}).")
             self.gh.close(n)
         except ReadFailed as failure:
@@ -1359,7 +1426,7 @@ class Daemon:
                                      "onto": parent["new_number"]})
 
     def reland(self, row: dict, cls: str, state: dict, summary: dict) -> None:
-        """Rebuild the head's final tree (after the usual union merge of the base) as an
+        """Rebuild the head's observed final tree as an
         ordered history on the base, push it to `<branch>-ordered` (never the original
         branch), and open a pull request that supersedes the original. Held instead if the
         rebuilt tree differs or the original admission still refuses it. The
@@ -1371,12 +1438,13 @@ class Daemon:
             return
         try:
             base_sha = self.git.main_sha()
-            step = self.git.union_step(base_sha, head, f"Merge {self.base} into {ref}")
+            step, record = self._merge_step(row, base_sha, head, f"Merge {self.base} into {ref}",
+                                           summary, "RELAND")
         except ReadFailed as failure:
             self._retry(summary, n, f"RELAND:{failure.reason}")
             return
         if step.status == "CONFLICT":
-            self.hold(row, "RELAND_CONFLICT", state, summary, paths=step.conflicts, cls=cls)
+            self.hold(row, "RELAND_CONFLICT", state, summary, paths=step.conflicts, cls=cls, extra=record)
             return
         if step.status != "CLEAN":
             self._retry(summary, n, f"RELAND:{step.reason}")
@@ -1408,6 +1476,8 @@ class Daemon:
         original = {"row": dict(row), "class": cls, "tree": step.tree, "ref": ordered_ref,
                     "inputs": self.round_inputs.get(n)}
         candidate = {**row, "headRefOid": final}
+        if row.get("native_tree_head") == head:
+            candidate["native_tree_head"] = final
         if self.tick_seconds is not None or self.admission_round_reads is not None:
             # The original future has been received: its replacement owns the
             # same PR slot and executor while the controller receives other heads.
@@ -1488,6 +1558,11 @@ class Daemon:
                 + _strip_trailers(row.get("body") or ""))
         try:
             new_number = self.gh.open_pr(ordered_ref, self.base, title, body)
+            if value.get("native_tree_head") == final:
+                summary.setdefault("repair_merges", []).append({"number": new_number, "source_number": n,
+                    "operation": "RELAND_SUCCESSOR", "base": base_sha, "head": final,
+                    "output_commit": final, "output_tree": original["tree"],
+                    "native_tree_required": True, "merge": value["merge"]})
             self.gh.comment(n, f"Superseded by #{new_number} (the same tree, with an ordered history).")
             self.gh.close(n)
         except ReadFailed as failure:

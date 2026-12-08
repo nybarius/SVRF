@@ -23,7 +23,7 @@ from .rules import is_base_payload_id, union_attributes
 
 @dataclass
 class Step:
-    """One union step: CLEAN with the commit and tree it made, CONFLICT with the paths,
+    """One merge step: CLEAN with the commit and tree it made, CONFLICT with the paths,
     or FAILED with the read failure."""
 
     status: str
@@ -42,6 +42,8 @@ class Reland:
     commits: list[str] = field(default_factory=list)
     tree: str | None = None
     reason: str | None = None
+    conflicts: list[str] = field(default_factory=list)
+    observations: list[dict] = field(default_factory=list)
 
 
 def _never(path: str) -> bool:
@@ -170,23 +172,62 @@ class RealGit:
             return {"status": "CONFLICT", "tree": None, "conflicts": sorted(set(lines))}
         return {"status": "FAILED", "tree": None, "conflicts": [], "reason": f"MERGE_TREE_FAILED:{done.returncode}"}
 
-    def pairs(self, rows: list[dict], base: str) -> dict:
+    def pairs(self, rows: list[dict], base: str, *, tree_provider=None) -> dict:
         """Which two heads conflict, read off git's merge of every unordered pair of heads
         not already in `base`. No gate runs."""
         live = [r for r in rows if not self.is_ancestor(r["head_sha"], base)]
         live.sort(key=lambda r: r["number"])
-        read, conflicts, unreadable = 0, [], []
+        read, conflicts, unreadable, observations = 0, [], [], []
         for i, left in enumerate(live):
             for right in live[i + 1:]:
                 read += 1
-                merge = self.merge_preview(left["head_sha"], right["head_sha"])
+                merge = None
+                required = any(row.get("native_tree_head") == row["head_sha"] for row in (left, right))
+                if tree_provider is not None:
+                    try:
+                        merge = tree_provider.observe(right["head_sha"], left["head_sha"], required=required)
+                    except Exception as error:
+                        merge = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                                 "base": left["head_sha"], "head": right["head_sha"],
+                                 "read_failure": "PROVIDER_FAILED:" + type(error).__name__}
+                    if merge["status"] == "LEGACY":
+                        merge = ({"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                                  "base": left["head_sha"], "head": right["head_sha"],
+                                  "provider_return": merge, "read_failure": "PROVIDER_OBSERVATION_REQUIRED"}
+                                 if required else None)
+                elif required:
+                    merge = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                             "base": left["head_sha"], "head": right["head_sha"],
+                             "read_failure": "PROVIDER_NOT_CONFIGURED"}
+                observed = {"merge": merge} if merge is not None else {}
+                if observed:
+                    observations.append({"a": left["number"], "b": right["number"], **observed})
+                else:
+                    merge = self.merge_preview(left["head_sha"], right["head_sha"])
                 if merge["status"] == "CONFLICT":
-                    conflicts.append({"a": left["number"], "b": right["number"], "paths": merge["conflicts"]})
+                    conflicts.append({"a": left["number"], "b": right["number"],
+                                      "paths": merge["conflicts"], **observed})
                 elif merge["status"] != "CLEAN":
-                    unreadable.append({"a": left["number"], "b": right["number"], "reason": merge["reason"]})
-        return {"read": read, "conflicts": conflicts, "unreadable": unreadable}
+                    unreadable.append({"a": left["number"], "b": right["number"],
+                                       "reason": merge.get("read_failure") or merge.get("reason"), **observed})
+        return {"read": read, "conflicts": conflicts, "unreadable": unreadable,
+                **({"observations": observations} if observations else {})}
 
     # ---- the union step
+
+    def observed_step(self, acc: str, head: str, tree: str, message: str) -> Step:
+        """Commit the command's observed tree without re-running the text merger."""
+        try:
+            if self._out("cat-file", "-t", tree) != "tree":
+                raise ReadFailed("PROVIDER_TREE_UNOBSERVED")
+            if self.is_ancestor(acc, head) and self.tree(head) == tree:
+                return Step("CLEAN", commit=head, tree=tree)
+            if self.is_ancestor(head, acc) and self.tree(acc) == tree:
+                return Step("CLEAN", commit=acc, tree=tree)
+            commit = self._out("commit-tree", tree, "-p", head, "-p", acc, "-m", message)
+            return Step("CLEAN", commit=commit, tree=tree)
+        except ReadFailed as failure:
+            return Step("FAILED", reason=failure.reason)
 
     def union_step(self, acc: str, head: str, message: str, union: Callable[[str], bool] | None = None) -> Step:
         """Merge `acc` (the base branch, or the fold so far) into the pull request `head`:
@@ -329,31 +370,90 @@ class RealGit:
             return Reland("MISMATCH", tree=parent_tree, reason="RELAND_TREE_MISMATCH")
         return Reland("CLEAN", commits=commits, tree=parent_tree)
 
-    def restack(self, old_parent: str, child: str, onto: str) -> Reland:
+    def restack(self, old_parent: str, child: str, onto: str, *,
+                tree_provider=None, native_required: bool = False) -> Reland:
         """Replay `child`'s own commits (the non-merge commits after `old_parent`) onto
-        `onto`, one `merge-tree --write-tree` and `commit-tree` each (no checkout), keeping
+        `onto`, one merge read and `commit-tree` each (no checkout), keeping
         every commit's author and message. CONFLICT at the first one that does not apply;
         nothing partial is returned as CLEAN."""
+        observations = []
         try:
             own = self._out("rev-list", "--reverse", "--no-merges", f"{old_parent}..{child}").split()
             parent, commits = onto, []
             for commit in own:
-                done = self._run("merge-tree", "--write-tree", f"--merge-base={commit}^", parent, commit)
-                if done.returncode == 1:
-                    return Reland("CONFLICT", commits=commits, reason=f"RESTACK_CONFLICT:{commit}")
-                if done.returncode != 0:
-                    raise ReadFailed(f"GIT_FAILED:merge-tree:{done.returncode}:{done.stderr.strip()[:160]}")
-                tree = done.stdout.split("\n", 1)[0].strip()
+                observe = getattr(tree_provider, "observe", None)
+                merge = None
+                if native_required or callable(observe):
+                    original_parents = self.parents(commit)
+                    if not original_parents:
+                        raise ReadFailed(f"RESTACK_PARENT_UNOBSERVED:{commit}")
+                    ancestor = original_parents[0]
+                    try:
+                        if not callable(observe):
+                            failure = ("PROVIDER_NOT_CONFIGURED" if tree_provider is None
+                                       else "PROVIDER_OBSERVATION_REQUIRED")
+                            merge = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                                     "base": commit, "head": parent, "ancestor_override": ancestor,
+                                     "read_failure": failure}
+                        else:
+                            merge = observe(parent, commit, required=native_required,
+                                            ancestor_override=ancestor)
+                    except Exception as error:
+                        merge = {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                                 "base": commit, "head": parent, "ancestor_override": ancestor,
+                                 "read_failure": "PROVIDER_FAILED:" + type(error).__name__}
+                    if merge["status"] == "LEGACY":
+                        merge = ({"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                                  "base": commit, "head": parent, "ancestor_override": ancestor,
+                                  "provider_return": merge, "read_failure": "PROVIDER_OBSERVATION_REQUIRED"}
+                                 if native_required else None)
+                    if merge is not None:
+                        native_required = True
+                        observations.append({"commit": commit, "parent": parent, "merge": merge})
+                        if merge["status"] == "CONFLICT":
+                            return Reland("CONFLICT", commits=commits, conflicts=merge["conflicts"],
+                                          reason=f"RESTACK_CONFLICT:{commit}", observations=observations)
+                        if merge["status"] != "CLEAN":
+                            return Reland("FAILED", commits=commits, observations=observations,
+                                          reason="NATIVE_MERGE_TREE_UNOBSERVED:" + merge["read_failure"])
+                        tree = merge["tree"]
+                        if self._out("cat-file", "-t", tree) != "tree":
+                            raise ReadFailed("PROVIDER_TREE_UNOBSERVED")
+                if merge is None:
+                    done = self._run("merge-tree", "--write-tree", f"--merge-base={commit}^", parent, commit)
+                    if done.returncode == 1:
+                        return Reland("CONFLICT", commits=commits, reason=f"RESTACK_CONFLICT:{commit}")
+                    if done.returncode != 0:
+                        raise ReadFailed(f"GIT_FAILED:merge-tree:{done.returncode}:{done.stderr.strip()[:160]}")
+                    tree = done.stdout.split("\n", 1)[0].strip()
                 name, email, date, message = self._out(
                     "log", "-1", "--format=%an%x00%ae%x00%aI%x00%B", commit).split("\x00", 3)
                 env = {**self.env, "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email, "GIT_AUTHOR_DATE": date}
                 parent = self._out("commit-tree", tree, "-p", parent, "-F", "-", input=message, env=env)
                 commits.append(parent)
-            return Reland("CLEAN", commits=commits, tree=self.tree(parent))
+            return Reland("CLEAN", commits=commits, tree=self.tree(parent), observations=observations)
         except ReadFailed as failure:
-            return Reland("FAILED", reason=failure.reason)
+            return Reland("FAILED", reason=failure.reason, observations=observations)
 
     # ---- writes
+
+    def publish_attempt(self, attempt_id: str, files: dict[str, bytes]) -> dict:
+        """One terminal admission attempt as a parentless commit at
+        refs/remotes/<remote>/attempts/<attempt_id>, its files byte for byte, written once:
+        a reader that fetches from this clone receives the attempt's own record."""
+        if not attempt_id or any(c not in "0123456789abcdef" for c in attempt_id):
+            raise ReadFailed("ATTEMPT_ID_UNOBSERVED")
+        entries = []
+        for name in sorted(files):
+            done = self._raw("hash-object", "-w", "--stdin", input=files[name])
+            if done.returncode != 0:
+                raise ReadFailed("GIT_FAILED:hash-object:" + str(done.returncode))
+            entries.append(f"100644 blob {done.stdout.decode().strip()}\t{name}\n")
+        tree = self._out("mktree", input="".join(entries))
+        commit = self._out("commit-tree", tree, "-m", "svrf admission attempt " + attempt_id)
+        ref = f"refs/remotes/{self.remote}/attempts/{attempt_id}"
+        self._out("update-ref", ref, commit, "0" * 40)
+        return {"ref": ref, "commit": commit}
 
     def push_branch(self, commit: str, branch: str) -> None:
         """Advance a branch on the remote to `commit` by refspec (never forced)."""

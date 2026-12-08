@@ -20,6 +20,8 @@ from test_tree_provider import FakeProvider, train
 
 
 class NativeProvider(FakeProvider):
+    """Bound receiver fixtures; original Git/JSON controls live in test_native_admission_tree."""
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.requirements = []
@@ -29,6 +31,15 @@ class NativeProvider(FakeProvider):
         self.requirements.append(required)
         self.prepared_commits.append(prepared_commit)
         return super().propose(ours, theirs)
+
+    def observe(self, ours, theirs, *, required=False, prepared_commit=None):
+        tree, reason = self.propose(ours, theirs, required=required, prepared_commit=prepared_commit)
+        value = {"head": ours, "base": theirs, "ancestor_override": None,
+                 "lane_order": [ours, theirs], "conflicts": []}
+        if reason is not None or self.mode == "wrong":
+            return {**value, "status": "UNOBSERVED", "tree": None,
+                    "read_failure": reason or "PROVIDER_TREE_UNOBSERVED", "proposed_tree": tree}
+        return {**value, "status": "CLEAN", "tree": tree}
 
 
 class NativeTreeRequired(unittest.TestCase):
@@ -48,10 +59,10 @@ class NativeTreeRequired(unittest.TestCase):
         address.write_text('{"task":"the-native-task","record":"the-native-record"}\n')
         return address
 
-    def run_train(self, *, mode="same", provider=True):
+    def run_train(self, *, mode="same", provider=True, legacy=False):
         repo = FakeRepo([11])
         gh, gate = FakeGitHub(repo), FakeGate(repo)
-        supplied = NativeProvider(repo, mode) if provider else None
+        supplied = (FakeProvider if legacy else NativeProvider)(repo, mode) if provider else None
         owner = train(repo, gh, gate, self.root / "receipts", tree_provider=supplied, max_rounds=1)
         result = owner.run([11])
         return repo, gh, gate, supplied, result
@@ -104,39 +115,34 @@ class NativeTreeRequired(unittest.TestCase):
                 self.assert_unpublished(repo, gh, gate, receipt)
                 self.assertTrue(provider.calls)
 
-    def test_a_required_matching_tree_still_runs_the_original_git_step(self):
+    def test_a_required_observed_tree_never_runs_the_textual_git_step(self):
         self.enroll()
         repo = FakeRepo([11])
         gh, gate = FakeGitHub(repo), FakeGate(repo)
         provider = NativeProvider(repo)
         owner = train(repo, gh, gate, self.root / "receipts", tree_provider=provider, max_rounds=1)
-        with patch.object(repo, "union_step", wraps=repo.union_step) as independent:
+        with patch.object(repo, "union_step", side_effect=AssertionError("textual donor was reacquired")) as independent:
             receipt = owner.run([11])
         self.assertEqual(gh.merged, [11])
-        self.assertEqual(independent.call_count, 2)
+        independent.assert_not_called()
         self.assertEqual(len(provider.calls), 2)
         self.assertEqual(provider.requirements, [True, True])
         self.assertTrue(all(row["identity"] for row in receipt["merges"]))
         self.assertEqual(receipt["tree_provider"]["git"], 0)
 
-    def test_each_required_provider_receives_its_original_prepared_commit(self):
+    def test_required_provider_only_receives_an_already_existing_prepared_commit(self):
         self.enroll()
-        repo = FakeRepo([11])
+        repo = FakeRepo([11, 12])
         provider = NativeProvider(repo)
         owner = train(repo, FakeGitHub(repo), FakeGate(repo), self.root / "receipts",
                       tree_provider=provider, max_rounds=1)
-        original = repo.union_step
-        prepared = []
-
-        def observe(*args, **kwargs):
-            step = original(*args, **kwargs)
-            prepared.append(step.commit)
-            return step
-
-        with patch.object(repo, "union_step", side_effect=observe):
-            owner.run([11])
-        self.assertEqual(len(prepared), 2)
-        self.assertEqual(provider.prepared_commits, prepared)
+        with patch.object(repo, "union_step", side_effect=AssertionError("textual donor was reacquired")):
+            joined, _ = owner.merge_step("h12", "h11", "concurrent", native_required=True)
+            forward, _ = owner.merge_step("c0", "h11", "forward", native_required=True)
+        self.assertEqual((joined.status, forward.status), ("CLEAN", "CLEAN"))
+        self.assertEqual(repo.parents(joined.commit), ["h11", "h12"])
+        self.assertEqual(forward.commit, "h11")
+        self.assertEqual(provider.prepared_commits, [None, "h11"])
 
     def test_a_native_refusal_at_landing_cannot_reuse_the_planning_return(self):
         self.enroll()
@@ -251,11 +257,10 @@ class NativeTreeRequired(unittest.TestCase):
         provider.mode = "refuse"
         owner.snapshot([11])
         family = owner.plan([11], repo.main)
-        self.assertIsNotNone(family)
+        self.assertIsNone(family)
         self.assertEqual(provider.requirements, [True, False])
-        self.assertEqual(family["steps"][0]["tree_source"], "git")
-        self.assertNotIn("native_tree_required", family["steps"][0])
-        self.assertNotIn("native_tree_head", owner.receipt["prs"]["11"])
+        self.assertEqual(owner.receipt["prs"]["11"]["native_tree_head"], changed)
+        self.assertEqual(owner.receipt["prs"]["11"]["merge"]["head"], changed)
 
     def _restart_after_native_enrollment_removal(self, *, disable=False):
         address = self.enroll()
@@ -298,12 +303,13 @@ class NativeTreeRequired(unittest.TestCase):
         self.assertEqual(summary["merged"], [])
         self.assertIn(11, summary["retry_later"])
 
-    def test_disabling_the_native_project_preserves_the_original_route_after_restart(self):
+    def test_disabling_the_native_project_keeps_the_observed_requirement_after_restart(self):
         repo, gh, requirements, summary = self._restart_after_native_enrollment_removal(disable=True)
-        self.assertEqual(gh.merged, [11])
-        self.assertTrue(repo.pushes)
-        self.assertEqual(requirements, [True, True, False, False])
-        self.assertEqual(summary["merged"], [11])
+        self.assertEqual((gh.merged, repo.pushes), ([], []))
+        self.assertGreaterEqual(len(requirements), 3)
+        self.assertTrue(all(requirements), requirements)
+        self.assertEqual(summary["merged"], [])
+        self.assertIn(11, summary["retry_later"])
 
     def test_a_changed_task_borrowed_record_or_file_input_refusal_cannot_land(self):
         self.enroll()
@@ -365,30 +371,21 @@ class NativeTreeRequired(unittest.TestCase):
                 finally:
                     enrollment.unlink()
 
-    def test_enrollment_removal_during_the_git_read_cannot_restore_fallback(self):
+    def test_enrollment_removal_during_the_native_read_cannot_restore_fallback(self):
         address = self.enroll()
         repo = FakeRepo([11])
         gh, gate = FakeGitHub(repo), FakeGate(repo)
-        original = repo.union_step
         provider = NativeProvider(repo)
-        optional = provider.propose
         required_reads = []
-
-        def step(*args):
-            if address.parent.exists():
-                shutil.rmtree(address.parent)
-            return original(*args)
-
-        repo.union_step = step
         def read(ours, theirs, *, required=False, prepared_commit=None):
             required_reads.append(required)
-            if required and not address.parent.exists():
-                return None, "PROVIDER_EXIT:126:NATIVE_MERGE_DOCUMENT_UNOBSERVED"
-            return optional(ours, theirs, required=required, prepared_commit=prepared_commit)
+            shutil.rmtree(address.parent)
+            return None, "PROVIDER_EXIT:126:NATIVE_MERGE_DOCUMENT_UNOBSERVED"
 
         provider.propose = read
-        receipt = train(repo, gh, gate, self.root / "receipts",
-                        tree_provider=provider, max_rounds=1).run([11])
+        with patch.object(repo, "union_step", side_effect=AssertionError("textual donor was reacquired")):
+            receipt = train(repo, gh, gate, self.root / "receipts",
+                            tree_provider=provider, max_rounds=1).run([11])
         self.assert_unpublished(repo, gh, gate, receipt)
         self.assertEqual(required_reads, [True])
 
@@ -410,7 +407,7 @@ class NativeTreeRequired(unittest.TestCase):
         merge.assert_not_called()
 
     def test_an_unenrolled_head_keeps_the_existing_fallback(self):
-        repo, gh, _, _, receipt = self.run_train(mode="refuse")
+        repo, gh, _, _, receipt = self.run_train(mode="refuse", legacy=True)
         self.assertEqual(gh.merged, [11])
         self.assertEqual(repo.tree(repo.main), "T0,11")
         self.assertEqual(receipt["tree_provider"]["git"], 2)
@@ -432,7 +429,7 @@ class NativeTreeRequired(unittest.TestCase):
     def test_an_unset_project_keeps_the_existing_fallback(self):
         self.enroll()
         os.environ.pop("METON_MERGE_PROJECT")
-        _, gh, _, _, receipt = self.run_train(mode="refuse")
+        _, gh, _, _, receipt = self.run_train(mode="refuse", legacy=True)
         self.assertEqual(gh.merged, [11])
         self.assertEqual(receipt["tree_provider"]["git"], 2)
 
@@ -482,16 +479,18 @@ class NativeFastForward(unittest.TestCase):
                 provider = type("Provider", (), {})()
                 calls = []
 
-                def propose(ours, theirs, *, required=False, prepared_commit=None):
+                def observe(ours, theirs, *, required=False, prepared_commit=None):
                     self.assertTrue(required)
                     self.assertEqual(prepared_commit, self.head)
                     calls.append((ours, theirs))
-                    return self.repo.tree(self.head), None
+                    return {"status": "CLEAN", "tree": self.repo.tree(self.head), "conflicts": [],
+                            "head": ours, "base": theirs, "ancestor_override": None}
 
-                provider.propose = propose
+                provider.observe = observe
                 owner = Train(self.repo, object(), object(), receipts=self.root / "receipts",
                               tree_provider=provider)
-                step, record = owner.merge_step(acc, head, "preview")
+                with patch.object(self.repo, "union_step", side_effect=AssertionError("textual donor was reacquired")):
+                    step, record = owner.merge_step(acc, head, "preview")
                 self.assertEqual(step.status, "CLEAN")
                 self.assertEqual(step.commit, self.head)
                 self.assertEqual(calls, [(head, acc)])
@@ -501,13 +500,20 @@ class NativeFastForward(unittest.TestCase):
         for acc, head in ((self.base, self.head), (self.head, self.base)):
             with self.subTest(acc=acc, head=head):
                 self.enroll(head)
-                provider = type("Provider", (), {"propose": lambda *_, **__: (None, "PROVIDER_EXIT:126")})()
+                def observe(ours, theirs, **options):
+                    return {"status": "UNOBSERVED", "tree": None, "conflicts": [],
+                            "head": ours, "base": theirs, "ancestor_override": None,
+                            "read_failure": "PROVIDER_EXIT:126"}
+                provider = type("Provider", (), {})()
+                provider.observe = observe
                 owner = Train(self.repo, object(), object(), receipts=self.root / "receipts",
                               tree_provider=provider)
-                step, _ = owner.merge_step(acc, head, "preview")
+                with patch.object(self.repo, "union_step", side_effect=AssertionError("textual donor was reacquired")):
+                    step, record = owner.merge_step(acc, head, "preview")
                 self.assertEqual(step.status, "FAILED")
                 self.assertIsNone(step.commit)
                 self.assertIsNone(step.tree)
+                self.assertEqual(record["merge"]["read_failure"], "PROVIDER_EXIT:126")
 
     def test_the_command_receives_the_original_requirement_after_enrollment_removal(self):
         self.enroll(self.head)

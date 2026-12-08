@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .admission import Admission
+from .admission_attempt import native_heads
 from .app import kind_of
 from .errors import ReadFailed
 from .gate import CommandGate
@@ -43,6 +44,7 @@ from .git import RealGit
 from .localhub import LocalHub
 from .rules import admission_decision, chunk, choose_families
 from .train import Train
+from .tree_provider import TreeCommand
 
 
 class ReplayError(ValueError):
@@ -132,23 +134,35 @@ def run(config, found: list[Reconstructed], *, base: str | None = None, gate: bo
                        capture_output=True, text=True)
         git = RealGit(work, base=config.base, union=config.union_paths)
         kind = kind_of(config)
+        provider = (TreeCommand(config.merge.tree_command, work,
+                                timeout=config.merge.tree_timeout_seconds)
+                    if config.merge.tree_command else None)
+        retained = native_heads(config.state_dir,
+            [{"number": item.number, "headRefOid": item.head_sha} for item in found],
+            receipts=config.receipts)
         admission_check = Admission(git, order=config.history.order, kind=kind,
                                     refactor_prefixes=tuple(config.history.refactor_prefixes),
                                     command=config.admission_command,
-                                    timeout=config.admission_timeout_minutes * 60)
+                                    timeout=config.admission_timeout_minutes * 60, tree_provider=provider)
         admission: dict[int, dict] = {}
         for item in found:
             try:
-                value = admission_check(item.head_sha, base_sha)
+                value = admission_check(item.head_sha, base_sha,
+                                        native_required=retained.get(item.number) == item.head_sha)
             except ReadFailed as failure:
-                admission[item.number] = {"decision": "RETRY", "class": None, "reason": failure.reason}
+                admission[item.number] = {"decision": "RETRY", "class": None, "reason": failure.reason,
+                    **({"read_basis": failure.read_basis} if failure.read_basis is not None else {})}
                 continue
             decision, cls = admission_decision(value, config.union_paths, reland=config.history.reland)
             admission[item.number] = {"decision": decision, "class": cls, "verdict": value.get("verdict"),
-                                      "residuals": value.get("residuals", [])}
+                                      "residuals": value.get("residuals", []),
+                                      **({"merge": value["merge"], "native_tree_head": value["native_tree_head"]}
+                                         if "native_tree_head" in value else {})}
         queue = [item.number for item in found if admission[item.number]["decision"] == "ADMIT"]
         by_number = {item.number: item for item in found}
-        rows = [{"number": n, "headRefOid": by_number[n].head_sha, "headRefName": f"replay-{n}"} for n in queue]
+        rows = [{"number": n, "headRefOid": by_number[n].head_sha, "headRefName": f"replay-{n}",
+                 **({"native_tree_head": admission[n]["native_tree_head"], "merge": admission[n]["merge"]}
+                    if "native_tree_head" in admission[n] else {})} for n in queue]
         receipts = Path(tmp) / "receipts"
         gate_cmd = CommandGate(work, Path(tmp) / "worktrees", config.train.jobs, config.gate.commands,
                                setup=config.gate.setup, logs=Path(tmp) / "logs",
@@ -157,9 +171,12 @@ def run(config, found: list[Reconstructed], *, base: str | None = None, gate: bo
                                failing_pattern=config.gate.failing_pattern, env=config.gate.env)
         train = Train(git, hub, gate_cmd, receipts=receipts, jobs=config.train.jobs,
                       family_size=config.train.family_size, max_rounds=1, dry_run=True, comment=False,
-                      is_union=config.union_paths)
+                      is_union=config.union_paths, tree_provider=provider)
         present = train.snapshot(queue, rows)
-        pairs = train.git.pairs([{"number": n, "head_sha": train.rows[n]["head_sha"]} for n in present], base_sha)
+        pairs = train.git.pairs([{"number": n, "head_sha": train.rows[n]["head_sha"],
+            **({"native_tree_head": train.rows[n]["native_tree_head"]}
+               if "native_tree_head" in train.rows[n] else {})} for n in present], base_sha,
+            **({"tree_provider": provider} if provider is not None else {}))
         chosen, out = choose_families(present, pairs.get("conflicts", []), pairs.get("unreadable", []),
                                       config.union_paths)
         families: list[dict] = []
