@@ -116,14 +116,17 @@ def status(config) -> dict:
     documents = Documents(config.document_source)
     state_dir = Path(config.state_dir)
     out: dict = {"repo": config.repo, "base": config.base, "state_dir": str(state_dir)}
+    state_path = documents.selected(state_dir / "state.json")
     try:
-        state = documents.read(documents.selected(state_dir / "state.json").read_bytes())
+        state = documents.read(state_path.read_bytes())
         out["last_tick"] = state.get("last_tick")
         out["held"] = [{"number": int(n), "reason": e.get("reason"), "head": (e.get("head") or "")[:12],
                         "failing": e.get("failing", [])[:3]} for n, e in sorted(state.get("held", {}).items(),
                                                                                key=lambda kv: int(kv[0]))]
-    except (OSError, ValueError):
+    except (OSError, ValueError) as error:
         out["last_tick"], out["held"] = None, []
+        if documents.identity is not None and (state_path.exists() or state_path.is_symlink()):
+            out["state_read_failure"] = "STATE_DOCUMENT_UNOBSERVED:" + str(state_path)
     receipts = documents.files(Path(config.receipts))
     if receipts:
         last = documents.read(receipts[-1].read_bytes())
@@ -162,9 +165,14 @@ def why(config, number: int) -> dict:
     failing lines and a plain next step, read entirely from local state: no network call."""
     out: dict = {"repo": config.repo, "number": number}
     documents = Documents(config.document_source)
+    state_path = documents.selected(Path(config.state_dir) / "state.json")
     try:
-        state = documents.read(documents.selected(Path(config.state_dir) / "state.json").read_bytes())
+        state = documents.read(state_path.read_bytes())
     except (OSError, ValueError):
+        if documents.identity is not None and (state_path.exists() or state_path.is_symlink()):
+            return {**out, "state": "UNOBSERVED",
+                    "read_failure": "STATE_DOCUMENT_UNOBSERVED:" + str(state_path),
+                    "next_step": "Read the selected state document before deciding this request."}
         state = {"held": {}}
     held = (state.get("held") or {}).get(str(number))
     if held:

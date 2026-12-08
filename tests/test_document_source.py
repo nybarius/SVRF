@@ -92,6 +92,15 @@ class OriginalDocuments(unittest.TestCase):
             self.owner().load_state()
         with self.assertRaisesRegex(ValueError, "DOCUMENT_SOURCE_REQUIRED"):
             Documents().selected(self.root / "state.json")
+        config = Config("example/project", state_dir=self.root, document_source=self.source)
+        self.assertIn("STATE_DOCUMENT_UNOBSERVED", status(config)["state_read_failure"])
+        self.assertEqual(why(config, 7)["state"], "UNOBSERVED")
+        with self.assertRaisesRegex(ValueError, "DOCUMENT_SOURCE_REQUIRED"):
+            status(Config("example/project", state_dir=self.root))
+        (self.root / "state.nym").unlink()
+        (self.root / "state.nym").symlink_to(self.root / "absent.nym")
+        with self.assertRaisesRegex(ReadFailed, "STATE_DOCUMENT_UNOBSERVED"):
+            self.owner().load_state()
 
     def test_train_receipt_keeps_its_exact_saved_bytes_and_original_event_path(self):
         received = []

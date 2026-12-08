@@ -35,7 +35,7 @@ class Documents:
 
     def selected(self, legacy: Path) -> Path:
         formed = legacy.with_suffix(".nym")
-        if formed.exists():
+        if formed.exists() or formed.is_symlink():
             if self._read is None:
                 raise ValueError("DOCUMENT_SOURCE_REQUIRED:" + str(formed))
             return formed

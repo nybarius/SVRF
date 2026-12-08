@@ -156,7 +156,7 @@ class Daemon:
                     value.setdefault(key, {})
                 return value
         except (OSError, ValueError) as error:
-            if self.documents.identity is not None and path.exists():
+            if self.documents.identity is not None and (path.exists() or path.is_symlink()):
                 raise ReadFailed("STATE_DOCUMENT_UNOBSERVED:" + str(path)) from error
         else:
             if self.documents.identity is not None:
