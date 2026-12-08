@@ -15,6 +15,8 @@ import json
 import time
 from pathlib import Path
 
+from .documents import Documents
+
 from . import __version__
 
 LANDED_STATES = ("LANDED",)
@@ -33,12 +35,13 @@ def _hour(ts: float) -> str:
     return time.strftime("%Y-%m-%dT%H:00Z", time.gmtime(ts))
 
 
-def load_receipts(directory: Path) -> tuple[list[dict], int]:
-    """Every readable receipt in `directory`, and how many `*.json` files could not be read."""
+def load_receipts(directory: Path, documents: Documents | None = None) -> tuple[list[dict], int]:
+    """Every readable document in `directory`, and how many could not be read."""
+    documents = documents or Documents()
     receipts, skipped = [], 0
-    for path in sorted(Path(directory).expanduser().glob("*.json")):
+    for path in documents.files(Path(directory).expanduser(), "*"):
         try:
-            value = json.loads(path.read_text(encoding="utf-8"))
+            value = documents.read(path.read_bytes())
         except (OSError, ValueError):
             skipped += 1
             continue
@@ -266,8 +269,9 @@ def render(summary: dict, title: str = "SVRF merge train") -> str:
     return page.replace("{{TITLE}}", safe_title).replace("{{DATA}}", _embed(summary))
 
 
-def build(receipts: Path, out: Path, title: str = "SVRF merge train") -> Path:
-    values, skipped = load_receipts(receipts)
+def build(receipts: Path, out: Path, title: str = "SVRF merge train", *,
+          documents: Documents | None = None) -> Path:
+    values, skipped = load_receipts(receipts, documents)
     summary = summarize(values)
     summary["skipped"] = skipped
     out = Path(out).expanduser()

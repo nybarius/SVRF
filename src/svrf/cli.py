@@ -39,6 +39,7 @@ import time
 from pathlib import Path
 
 from . import __version__, dashboard, replay as replayer
+from .documents import Documents
 from .app import build, ensure_clone
 from .config import ConfigError, load
 from .errors import ReadFailed
@@ -112,19 +113,23 @@ def _watch(daemon, config, *, path, interval=None, dry_run=False) -> int:
 
 
 def status(config) -> dict:
+    documents = Documents(config.document_source)
     state_dir = Path(config.state_dir)
     out: dict = {"repo": config.repo, "base": config.base, "state_dir": str(state_dir)}
+    state_path = documents.selected(state_dir / "state.json")
     try:
-        state = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
+        state = documents.read(state_path.read_bytes())
         out["last_tick"] = state.get("last_tick")
         out["held"] = [{"number": int(n), "reason": e.get("reason"), "head": (e.get("head") or "")[:12],
                         "failing": e.get("failing", [])[:3]} for n, e in sorted(state.get("held", {}).items(),
                                                                                key=lambda kv: int(kv[0]))]
-    except (OSError, ValueError):
+    except (OSError, ValueError) as error:
         out["last_tick"], out["held"] = None, []
-    receipts = sorted(Path(config.receipts).glob("train-*.json"))
+        if documents.identity is not None and (state_path.exists() or state_path.is_symlink()):
+            out["state_read_failure"] = "STATE_DOCUMENT_UNOBSERVED:" + str(state_path)
+    receipts = documents.files(Path(config.receipts))
     if receipts:
-        last = json.loads(receipts[-1].read_text(encoding="utf-8"))
+        last = documents.read(receipts[-1].read_bytes())
         out["last_receipt"] = {"path": str(receipts[-1]), "started": last.get("started"),
                                "finished": last.get("finished"),
                                "merged": [m["number"] for m in last.get("merges", []) if m.get("identity")],
@@ -135,7 +140,8 @@ def status(config) -> dict:
 
 
 def _last_receipt(config, number: int | None = None, tick: dict | None = None) -> dict | None:
-    receipts = sorted(Path(config.receipts).glob("train-*.json"))
+    documents = Documents(config.document_source)
+    receipts = documents.files(Path(config.receipts))
     if not receipts:
         return None
     selected = (tick or {}).get("receipts") or []
@@ -144,7 +150,7 @@ def _last_receipt(config, number: int | None = None, tick: dict | None = None) -
     receipts = [p for p in receipts if str(p) in selected] if str(receipts[-1]) in selected else receipts[-1:]
     for path in reversed(receipts):
         try:
-            receipt = json.loads(path.read_text(encoding="utf-8"))
+            receipt = documents.read(path.read_bytes())
         except (OSError, ValueError):
             continue
         if (number is None or any(m.get("number") == number for m in receipt.get("merges", []))
@@ -158,9 +164,15 @@ def why(config, number: int) -> dict:
     """Why one pull request is held or where it sits in the last round's queue, with its
     failing lines and a plain next step, read entirely from local state: no network call."""
     out: dict = {"repo": config.repo, "number": number}
+    documents = Documents(config.document_source)
+    state_path = documents.selected(Path(config.state_dir) / "state.json")
     try:
-        state = json.loads((Path(config.state_dir) / "state.json").read_text(encoding="utf-8"))
+        state = documents.read(state_path.read_bytes())
     except (OSError, ValueError):
+        if documents.identity is not None and (state_path.exists() or state_path.is_symlink()):
+            return {**out, "state": "UNOBSERVED",
+                    "read_failure": "STATE_DOCUMENT_UNOBSERVED:" + str(state_path),
+                    "next_step": "Read the selected state document before deciding this request."}
         state = {"held": {}}
     held = (state.get("held") or {}).get(str(number))
     if held:
@@ -235,6 +247,7 @@ def main(argv: list[str] | None = None, *, github=None) -> int:
     dash.add_argument("--receipts", required=True, help="directory of train-*.json receipts")
     dash.add_argument("--out", required=True, help="directory to write index.html into")
     dash.add_argument("--title", default="SVRF merge train")
+    dash.add_argument("--document-source", type=Path, help="the configured document source for stored records")
     sub.add_parser("doctor", help="read-only checks: token, branch protection, gate command, rate budget")
     sub.add_parser("mcp", help="an MCP server over stdio: queue_status, why_held, requeue (see docs/AGENTS.md)")
     init_p = sub.add_parser("init", help="detect this project and write svrf.toml + a scheduled workflow")
@@ -269,7 +282,17 @@ def main(argv: list[str] | None = None, *, github=None) -> int:
             return 126
 
     if args.command == "dashboard":
-        index = dashboard.build(Path(args.receipts), Path(args.out), title=args.title)
+        source = args.document_source
+        if source is None and args.config:
+            config_path = Path(args.config)
+            try:
+                config_path.lstat()
+            except FileNotFoundError:
+                pass  # The original standalone dashboard needs no configuration.
+            else:
+                source = load(config_path).document_source
+        index = dashboard.build(Path(args.receipts), Path(args.out), title=args.title,
+                                documents=Documents(source))
         _print({"dashboard": str(index)})
         return 0
 

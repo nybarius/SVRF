@@ -10,6 +10,7 @@ from . import history
 from .admission import Admission
 from .config import Config, ConfigError
 from .daemon import Daemon
+from .documents import Documents
 from .errors import ReadFailed
 from .gate import CommandGate, MemoryGuard
 from .git import RealGit
@@ -35,6 +36,7 @@ def kind_of(config: Config):
 
 
 def build(config: Config, *, github=None, dry_run: bool = False, clock=None, sleep=None) -> Daemon:
+    documents = Documents(config.document_source)
     union = config.union_paths
     git = RealGit(config.clone, identity=(config.git_name, config.git_email), remote=config.remote,
                   base=config.base, union=union)
@@ -63,7 +65,7 @@ def build(config: Config, *, github=None, dry_run: bool = False, clock=None, sle
                      "memory": memory, "rate_floor": config.train.rate_floor,
                      "max_rounds": config.train.max_rounds, "comment": config.train.comment,
                      "pr_comments": config.ui.pr_comments, "status_checks": config.ui.status_checks,
-                     "dashboard_url": config.ui.dashboard_url}
+                     "dashboard_url": config.ui.dashboard_url, "documents": documents}
     if config.merge.tree_command:
         train_options["tree_provider"] = TreeCommand(config.merge.tree_command, config.clone,
                                                      timeout=config.merge.tree_timeout_seconds)
@@ -78,6 +80,7 @@ def build(config: Config, *, github=None, dry_run: bool = False, clock=None, sle
             raise ConfigError(f"demand driver unavailable: {exc}") from exc
     return Daemon(git, github or RealGitHub(config.repo, limit=config.train.snapshot_limit), gate, admission, state_dir=config.state_dir,
                   receipts=config.receipts, base=config.base, dry_run=dry_run, rate_floor=config.train.rate_floor,
+                  documents=documents,
                   lock_path=config.lock, hold_label=config.hold_label, admission_watch=config.admission_watch,
                   is_union=union, repair=config.repair, jobs=config.train.jobs, memory=memory,
                   admission_jobs=config.admission_slots,

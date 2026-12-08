@@ -11,11 +11,15 @@ Fields are copied by an allow list, so a field this script does not know is neve
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from svrf.documents import Documents
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
 CODE = re.compile(r"^[A-Z][A-Z0-9_]*$")
@@ -135,14 +139,17 @@ class Anonymizer:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 2:
-        print(__doc__, file=sys.stderr)
-        return 2
-    src, dst = Path(argv[0]), Path(argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("destination", type=Path)
+    parser.add_argument("--document-source", type=Path)
+    args = parser.parse_args(argv)
+    src, dst = args.source, args.destination
+    documents = Documents(args.document_source)
     dst.mkdir(parents=True, exist_ok=True)
     anonymizer = Anonymizer()
-    for index, path in enumerate(sorted(src.glob("*.json"))):
-        receipt = anonymizer.receipt(json.loads(path.read_text(encoding="utf-8")))
+    for index, path in enumerate(documents.files(src, "*")):
+        receipt = anonymizer.receipt(documents.read(path.read_bytes()))
         name = f"train-{receipt['started']}-{index:04d}.json"
         (dst / name).write_text(json.dumps(receipt, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     return 0

@@ -11,6 +11,8 @@ import json
 import math
 import os
 from pathlib import Path
+
+from .documents import Documents
 import stat
 import tempfile
 from threading import RLock
@@ -49,15 +51,16 @@ def _number(value) -> bool:
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def _decode_progress(data: bytes) -> list[dict]:
+def _decode_progress(data: bytes, documents: Documents | None = None) -> list[dict]:
     """Validate the source's own schema and chain before projecting any facts."""
     if not data or not data.endswith(b"\n"):
         raise ValueError("PROGRESS_INCOMPLETE")
+    documents = documents or Documents()
     events, previous, schema = [], None, None
     for index, line in enumerate(data.splitlines()):
         if len(line) > MAX_EVENT_BYTES:
             raise ValueError("PROGRESS_EVENT_LIMIT")
-        event = json.loads(line)
+        event = documents.read(line)
         if not isinstance(event, dict):
             raise ValueError("PROGRESS_EVENT_INVALID")
         if index == 0:
@@ -152,7 +155,8 @@ def _summarize_progress(events: list[dict], wall: float, monotonic: float) -> di
 
 
 def read_progress(path: Path, *, expected: dict | None = None,
-                  wall: float | None = None, monotonic: float | None = None) -> dict:
+                  wall: float | None = None, monotonic: float | None = None,
+                  documents: Documents | None = None) -> dict:
     """Read one bounded original chain. Invalid or absent work stays unobserved."""
     wall = time.time() if wall is None else wall
     monotonic = time.monotonic() if monotonic is None else monotonic
@@ -171,7 +175,7 @@ def read_progress(path: Path, *, expected: dict | None = None,
         return {**result, "reason": "PROGRESS_READ_LIMIT"}
     result.update(sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
     try:
-        events = _decode_progress(data)
+        events = _decode_progress(data, documents)
         if expected is not None and any(events[0].get(key) != value for key, value in expected.items()):
             raise ValueError("PROGRESS_SOURCE_MISMATCH")
         summary = _summarize_progress(events, wall, monotonic)
@@ -186,7 +190,8 @@ _OID = frozenset("0123456789abcdef")
 
 def _return_at_line(value: dict, record: Path) -> None:
     """The terminal record's bytes as a return a line captures, as the lab returns its receipts: under the host's
-    line root (SVRF_LINE_ROOT) at lines/train/attempts/pr<N>/<head>/<attempt_id>.json. A plain file, written once:
+    line root (SVRF_LINE_ROOT) at lines/train/attempts/pr<N>/<head>/<attempt_id> with the original suffix.
+    A plain file, written once:
     an existing return is never overwritten. With no root, a root that is not an existing directory, or a head that
     is not a full commit, nothing is written; a failed write leaves the attempt and its record as they are."""
     root, head, pr, attempt = (os.environ.get("SVRF_LINE_ROOT"), value.get("head"), value.get("pr"),
@@ -195,7 +200,7 @@ def _return_at_line(value: dict, record: Path) -> None:
             or not set(head) <= _OID or not isinstance(pr, int) or pr <= 0
             or not isinstance(attempt, str) or not attempt or not set(attempt) <= _OID):
         return
-    path = Path(root) / "lines" / "train" / "attempts" / f"pr{pr}" / head / f"{attempt}.json"
+    path = Path(root) / "lines" / "train" / "attempts" / f"pr{pr}" / head / (attempt + record.suffix)
     temporary = None
     try:
         data = record.read_bytes()
@@ -215,8 +220,10 @@ def _return_at_line(value: dict, record: Path) -> None:
 
 
 class AdmissionAttempt:
-    def __init__(self, state_dir: Path, pr: int, head: str, base: str, *, clock=time.time, persist=True, source=None):
+    def __init__(self, state_dir: Path, pr: int, head: str, base: str, *, clock=time.time, persist=True, source=None,
+                 documents: Documents | None = None):
         self.clock, self.persist = clock, persist
+        self.documents = documents or Documents()
         self._lock = RLock()
         self._finished = None
         self._terminal_saved = False
@@ -224,7 +231,7 @@ class AdmissionAttempt:
         self._started = time.monotonic()
         root = Path(state_dir).resolve()
         attempt_id = uuid.uuid4().hex
-        self.path = root / "admission-attempts" / f"{attempt_id}.json"
+        self.path = self.documents.path(root / "admission-attempts" / f"{attempt_id}.json")
         self.progress_file = root / "admission-progress" / f"pr-{pr}" / f"{attempt_id}.jsonl"
         self._data = {
             "schema_version": "svrf.admission-attempt/1", "attempt_id": attempt_id,
@@ -234,6 +241,7 @@ class AdmissionAttempt:
         }
         if source is not None:
             self._data.update(source)
+        self._data = self.documents.bound(self._data)
         self.snapshot()  # Persist the source before an executor can start it.
 
     def _write(self, value: dict) -> None:
@@ -257,8 +265,7 @@ class AdmissionAttempt:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
                                              prefix="." + self.path.stem + "-", delete=False) as stream:
                 temporary = Path(stream.name)
-                json.dump(value, stream, sort_keys=True)
-                stream.write("\n")
+                stream.write(self.documents.bytes(value, indent=None).decode("utf-8"))
                 stream.flush()
                 if sync:
                     os.fsync(stream.fileno())
@@ -285,7 +292,7 @@ class AdmissionAttempt:
             value["elapsed_seconds"] = round(max(0.0, (self._finished or monotonic) - self._started), 6)
             value["progress"] = read_progress(
                 self.progress_file, expected={key: value[key] for key in ("pr", "head", "base")},
-                wall=wall, monotonic=monotonic)
+                wall=wall, monotonic=monotonic, documents=self.documents)
             if self.persist:
                 try:
                     self._write(value)
